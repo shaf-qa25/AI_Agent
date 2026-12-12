@@ -1,5 +1,6 @@
 
-from sentence_transformers import CrossEncoder
+import os
+import re
 
 
 class CrossEncoderReranker:
@@ -9,14 +10,42 @@ class CrossEncoderReranker:
         model_name="cross-encoder/ms-marco-MiniLM-L-6-v2"
     ):
 
-        print("Loading Cross-Encoder model...")
-
-        self.model = CrossEncoder(
-            model_name,
-            max_length=512
+        self.lightweight = (
+            os.getenv("AI_LIGHTWEIGHT_MODE", "false").lower() == "true"
         )
 
-        print("Cross-Encoder model loaded successfully!")
+        self.model = None
+
+        if self.lightweight:
+            print("Using lightweight lexical reranker.")
+        else:
+            from sentence_transformers import CrossEncoder
+
+            print("Loading Cross-Encoder model...")
+
+            self.model = CrossEncoder(
+                model_name,
+                max_length=512
+            )
+
+            print("Cross-Encoder model loaded successfully!")
+
+    def _lexical_score(self, query, document):
+
+        query_tokens = set(
+            re.findall(r"\b\w+\b", query.lower())
+        )
+
+        document_tokens = set(
+            re.findall(r"\b\w+\b", document.lower())
+        )
+
+        if not query_tokens or not document_tokens:
+            return 0.0
+
+        overlap = len(query_tokens.intersection(document_tokens))
+
+        return overlap / len(query_tokens)
 
     def rerank(
         self,
@@ -43,21 +72,24 @@ class CrossEncoderReranker:
                 "Documents, metadata and IDs must have equal lengths."
             )
 
-        # STEP 1: Create query-document pairs
+        if self.lightweight:
 
-        pairs = [
-            [query, document]
-            for document in documents
-        ]
+            scores = [
+                self._lexical_score(query, document)
+                for document in documents
+            ]
 
-        # STEP 2: Calculate relevance scores
+        else:
 
-        scores = self.model.predict(
-            pairs,
-            show_progress_bar=False
-        )
+            pairs = [
+                [query, document]
+                for document in documents
+            ]
 
-        # STEP 3: Combine documents with scores
+            scores = self.model.predict(
+                pairs,
+                show_progress_bar=False
+            )
 
         results = []
 
@@ -75,14 +107,10 @@ class CrossEncoderReranker:
                 "rerank_score": float(score)
             })
 
-        # STEP 4: Sort by relevance
-
         results.sort(
             key=lambda result: result["rerank_score"],
             reverse=True
         )
-
-        # STEP 5: Return top-K
 
         return results[:top_k]
 
@@ -111,11 +139,7 @@ if __name__ == "__main__":
 
         query = input("\nAsk a question: ").strip()
 
-        if not query:
-
-            print("Please enter a question.")
-
-        else:
+        if query:
 
             results = reranker.rerank(
                 query=query,
@@ -125,17 +149,9 @@ if __name__ == "__main__":
                 top_k=3
             )
 
-            print("\n--- Cross-Encoder Reranked Results ---\n")
-
             for index, result in enumerate(results, start=1):
 
-                print(f"Rank: {index}")
-                print("ID:", result["id"])
+                print(f"\nRank: {index}")
                 print("Source:", result["metadata"].get("source"))
-                print("Page:", result["metadata"].get("page"))
-                print(
-                    "Rerank Score:",
-                    round(result["rerank_score"], 5)
-                )
+                print("Score:", result["rerank_score"])
                 print("Content:", result["document"])
-                print("-" * 60)

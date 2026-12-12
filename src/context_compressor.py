@@ -1,17 +1,20 @@
 
+import os
 import re
 
 
 class ContextCompressor:
 
-    def __init__(self, cross_encoder_model):
+    def __init__(self, cross_encoder_model=None):
 
         self.model = cross_encoder_model
 
-        # Number of top-ranked sentences to preserve per chunk.
+        self.lightweight = (
+            os.getenv("AI_LIGHTWEIGHT_MODE", "false").lower() == "true"
+        )
+
         self.max_sentences_per_result = 5
 
-        # Important terms that may indicate requirements or criteria.
         self.requirement_patterns = [
             r"\beligib\w*\b",
             r"\bqualif\w*\b",
@@ -29,7 +32,6 @@ class ContextCompressor:
             r"\binstitution\b",
             r"\bstudents?\b",
             r"\bgraduates?\b",
-            r"\bpost.?graduates?\b",
             r"\bcompleted\b",
             r"\bappeared\b",
             r"\bapply\b",
@@ -87,6 +89,24 @@ class ContextCompressor:
             for pattern in self.requirement_patterns
         )
 
+    def _lexical_score(self, query, sentence):
+
+        query_tokens = set(
+            re.findall(r"\b\w+\b", query.lower())
+        )
+
+        sentence_tokens = set(
+            re.findall(r"\b\w+\b", sentence.lower())
+        )
+
+        if not query_tokens or not sentence_tokens:
+            return 0.0
+
+        return (
+            len(query_tokens.intersection(sentence_tokens))
+            / len(query_tokens)
+        )
+
     def compress(self, query, results, max_sentences=5):
 
         if not results:
@@ -100,8 +120,6 @@ class ContextCompressor:
         requirement_query = self._is_requirement_query(query)
 
         sentence_candidates = []
-
-        # STEP 1: Split every retrieved chunk into sentences.
 
         for result_index, result in enumerate(results):
 
@@ -120,25 +138,30 @@ class ContextCompressor:
         if not sentence_candidates:
             return []
 
-        # STEP 2: Create query-sentence pairs.
+        if self.lightweight or self.model is None:
 
-        pairs = [
-            [query, item["sentence"]]
-            for item in sentence_candidates
-        ]
+            scores = [
+                self._lexical_score(
+                    query,
+                    item["sentence"]
+                )
+                for item in sentence_candidates
+            ]
 
-        # STEP 3: Calculate CrossEncoder relevance scores.
+        else:
 
-        scores = self.model.predict(
-            pairs,
-            show_progress_bar=False
-        )
+            pairs = [
+                [query, item["sentence"]]
+                for item in sentence_candidates
+            ]
+
+            scores = self.model.predict(
+                pairs,
+                show_progress_bar=False
+            )
 
         for item, score in zip(sentence_candidates, scores):
-
             item["score"] = float(score)
-
-        # STEP 4: Group sentences by their original chunks.
 
         grouped_candidates = {}
 
@@ -150,8 +173,6 @@ class ContextCompressor:
                 result_index, []
             ).append(item)
 
-        # STEP 5: Select relevant sentences from each chunk.
-
         selected_lookup = {}
 
         for result_index, candidates in grouped_candidates.items():
@@ -162,7 +183,6 @@ class ContextCompressor:
                 reverse=True
             )
 
-            # Keep top-ranked sentences from every retrieved chunk.
             top_sentences = ranked_sentences[:max_sentences]
 
             for item in top_sentences:
@@ -173,10 +193,6 @@ class ContextCompressor:
                 )
 
                 selected_lookup[key] = item["sentence"]
-
-            # Preserve important requirement-related sentences.
-            # These may have low CrossEncoder scores but contain
-            # essential eligibility or application information.
 
             if requirement_query:
 
@@ -193,8 +209,6 @@ class ContextCompressor:
 
                         selected_lookup[key] = item["sentence"]
 
-        # STEP 6: Reconstruct compressed chunks in original order.
-
         compressed_results = []
 
         for result_index, result in enumerate(results):
@@ -210,7 +224,6 @@ class ContextCompressor:
                 key = (result_index, sentence_index)
 
                 if key in selected_lookup:
-
                     compressed_text.append(
                         selected_lookup[key]
                     )
@@ -225,36 +238,19 @@ class ContextCompressor:
 
                 compressed_results.append(compressed_result)
 
-        # STEP 7: Print compression statistics.
-
         selected_count = sum(
             len(self._split_sentences(result["document"]))
             for result in compressed_results
         )
 
         print("\n--- Context Compression Summary ---")
-
-        print(
-            f"Original sentences: {len(sentence_candidates)}"
-        )
-
-        print(
-            f"Preserved sentences: {selected_count}"
-        )
-
-        print(
-            f"Original chunks: {len(results)}"
-        )
-
-        print(
-            f"Compressed chunks: {len(compressed_results)}"
-        )
+        print(f"Original sentences: {len(sentence_candidates)}")
+        print(f"Preserved sentences: {selected_count}")
+        print(f"Original chunks: {len(results)}")
+        print(f"Compressed chunks: {len(compressed_results)}")
 
         if requirement_query:
-
-            print(
-                "Requirement preservation: Enabled"
-            )
+            print("Requirement preservation: Enabled")
 
         return compressed_results
 
@@ -285,15 +281,8 @@ if __name__ == "__main__":
             max_sentences=5
         )
 
-        print("\n--- Compressed Context ---\n")
-
-        if not compressed_results:
-
-            print("No relevant context found.")
-
         for result in compressed_results:
 
-            print("Source:", result["metadata"]["source"])
+            print("\nSource:", result["metadata"]["source"])
             print("Page:", result["metadata"]["page"])
             print("Content:", result["document"])
-            print("-" * 50)
