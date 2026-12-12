@@ -1,0 +1,68 @@
+
+# ==============================
+# Environment variables / Secrets
+# ==============================
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# ==============================
+# Python
+# ==============================
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+wheels/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# ==============================
+# Frontend / Node
+# ==============================
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.*
+
+# ==============================
+# Databases / Local memory
+# ==============================
+chroma_db/
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+
+# ==============================
+# Private documents / Uploads
+# ==============================
+data/uploads/
+data/**/*.pdf
+
+# ==============================
+# IDE / OS
+# ==============================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Local database and memory
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+
+# Private PDFs and uploaded documents
+data/uploads/
+data/**/*.pdf

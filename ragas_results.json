@@ -1,0 +1,219 @@
+{
+    "total_samples": 8,
+    "average_scores": {
+        "context_precision": 0.7857,
+        "context_recall": 0.9643,
+        "faithfulness": 0.9286,
+        "answer_relevancy": 0.7663,
+        "completeness": 1.0,
+        "citation_correctness": 0.75,
+        "unsupported_claim_ratio": 0.2913
+    },
+    "metric_coverage": {
+        "context_precision": {
+            "successful_samples": 7,
+            "failed_samples": 1,
+            "total_samples": 8,
+            "coverage_percentage": 87.5
+        },
+        "context_recall": {
+            "successful_samples": 7,
+            "failed_samples": 1,
+            "total_samples": 8,
+            "coverage_percentage": 87.5
+        },
+        "faithfulness": {
+            "successful_samples": 7,
+            "failed_samples": 1,
+            "total_samples": 8,
+            "coverage_percentage": 87.5
+        },
+        "answer_relevancy": {
+            "successful_samples": 8,
+            "failed_samples": 0,
+            "total_samples": 8,
+            "coverage_percentage": 100.0
+        },
+        "completeness": {
+            "successful_samples": 8,
+            "failed_samples": 0,
+            "total_samples": 8,
+            "coverage_percentage": 100.0
+        },
+        "citation_correctness": {
+            "successful_samples": 8,
+            "failed_samples": 0,
+            "total_samples": 8,
+            "coverage_percentage": 100.0
+        },
+        "unsupported_claim_ratio": {
+            "successful_samples": 8,
+            "failed_samples": 0,
+            "total_samples": 8,
+            "coverage_percentage": 100.0
+        }
+    },
+    "metric_directions": {
+        "higher_is_better": [
+            "context_precision",
+            "context_recall",
+            "faithfulness",
+            "answer_relevancy",
+            "completeness",
+            "citation_correctness"
+        ],
+        "lower_is_better": [
+            "unsupported_claim_ratio"
+        ]
+    },
+    "individual_results": [
+        {
+            "user_input": "How many annual leave days do employees get?",
+            "scores": {
+                "context_precision": 0.49999999995,
+                "context_recall": 1.0,
+                "faithfulness": 1.0,
+                "answer_relevancy": 0.9228310985302874,
+                "completeness": 1.0,
+                "citation_correctness": 1.0,
+                "unsupported_claim_ratio": 0.0
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The answer includes the reference information (18 days) and thus covers all important content.",
+                "citation_correctness": "Both citations correctly match the retrieved passages that support the 20‑day and 18‑day statements.",
+                "unsupported_claim_ratio": "All factual statements are backed by the provided contexts; no unsupported claims."
+            }
+        },
+        {
+            "user_input": "How early should foreseeable leave be requested?",
+            "scores": {
+                "context_precision": 0.9999999999,
+                "context_recall": 1.0,
+                "faithfulness": 1.0,
+                "answer_relevancy": 0.9485491429623321,
+                "completeness": 1.0,
+                "citation_correctness": 1.0,
+                "unsupported_claim_ratio": 0.0
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The answer includes the full statement from the reference answer.",
+                "citation_correctness": "The cited source page contains the exact wording supporting the claim.",
+                "unsupported_claim_ratio": "All factual content is backed by the retrieved context; no unsupported claims."
+            }
+        },
+        {
+            "user_input": "What should an unwell employee do?",
+            "scores": {
+                "context_precision": 0.9999999999,
+                "context_recall": 1.0,
+                "faithfulness": 1.0,
+                "answer_relevancy": 0.8471629609689998,
+                "completeness": 1.0,
+                "citation_correctness": 1.0,
+                "unsupported_claim_ratio": 0.0
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The generated answer includes the reference answer's key point (inform manager promptly) and thus fully covers the required information.",
+                "citation_correctness": "The citation points to the retrieved document that contains all the statements made, so the citation correctly supports the claims.",
+                "unsupported_claim_ratio": "All factual statements are backed by the provided context; no unsupported claims are present."
+            }
+        },
+        {
+            "user_input": "Which public holidays does the company observe?",
+            "scores": {
+                "context_precision": 0.9999999999,
+                "context_recall": 1.0,
+                "faithfulness": 1.0,
+                "answer_relevancy": 0.9428393764941543,
+                "completeness": 1.0,
+                "citation_correctness": 1.0,
+                "unsupported_claim_ratio": 0.0
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The generated answer fully matches the reference answer, covering the entire important information.",
+                "citation_correctness": "The citation correctly points to the retrieved document that contains the exact statement supporting the claim.",
+                "unsupported_claim_ratio": "All factual content is supported by the provided context; there are no unsupported claims."
+            }
+        },
+        {
+            "user_input": "Is remote work permitted?",
+            "scores": {
+                "context_precision": 0.9999999999666667,
+                "context_recall": 1.0,
+                "faithfulness": 1.0,
+                "answer_relevancy": 0.999999999999917,
+                "completeness": 1.0,
+                "citation_correctness": 1.0,
+                "unsupported_claim_ratio": 0.0
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The answer includes the reference’s key point (manager‑approved remote work) and adds no missing essential information.",
+                "citation_correctness": "Both citations correctly back the statements about permission, manager approval, and required conditions.",
+                "unsupported_claim_ratio": "All factual statements are covered by the retrieved documents, so no unsupported claims."
+            }
+        },
+        {
+            "user_input": "How many annual leave days do employees get? If company documents provide different figures, identify both figures, explain the disagreement, and cite the corresponding documents. Do not arbitrarily choose one figure.",
+            "scores": {
+                "context_precision": 0.9999999999,
+                "context_recall": 0.75,
+                "faithfulness": 1.0,
+                "answer_relevancy": 0.5436413067269615,
+                "completeness": 1.0,
+                "citation_correctness": 1.0,
+                "unsupported_claim_ratio": 0.33
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The answer includes both figures (20 days and 18 days) and explicitly notes the conflict, matching the reference answer fully.",
+                "citation_correctness": "Both figures are correctly cited to the exact retrieved passages from hr_policy.pdf and AICompany_Employee_Policy.pdf.",
+                "unsupported_claim_ratio": "All numeric claims are supported; only the statement about lack of additional information is not directly backed by the provided contexts, resulting in a small proportion of unsupported content."
+            }
+        },
+        {
+            "user_input": "What is the exact monthly cafeteria meal allowance provided to employees?",
+            "scores": {
+                "context_precision": null,
+                "context_recall": null,
+                "faithfulness": null,
+                "answer_relevancy": 0.08923107480810011,
+                "completeness": 1.0,
+                "citation_correctness": 0.0,
+                "unsupported_claim_ratio": 1.0
+            },
+            "metric_errors": {
+                "context_precision": "retrieved_contexts cannot be empty",
+                "context_recall": "retrieved_contexts cannot be empty",
+                "faithfulness": "retrieved_contexts is missing. Please add retrieved_contexts to the test sample."
+            },
+            "custom_metric_feedback": {
+                "completeness": "The answer fully mirrors the reference by stating no allowance information is available.",
+                "citation_correctness": "No citations are provided despite a factual claim about document coverage, resulting in incorrect citation usage.",
+                "unsupported_claim_ratio": "The sole factual claim about lacking relevant information is unsupported by any retrieved context."
+            }
+        },
+        {
+            "user_input": "What is the exact annual performance bonus amount guaranteed to every employee?",
+            "scores": {
+                "context_precision": 0.0,
+                "context_recall": 1.0,
+                "faithfulness": 0.5,
+                "answer_relevancy": 0.8362465209811774,
+                "completeness": 1.0,
+                "citation_correctness": 0.0,
+                "unsupported_claim_ratio": 1.0
+            },
+            "metric_errors": {},
+            "custom_metric_feedback": {
+                "completeness": "The answer fully matches the reference answer by stating that no bonus amount is specified.",
+                "citation_correctness": "The citation points to a page about annual leave, which does not support the claim about the bonus; thus incorrect.",
+                "unsupported_claim_ratio": "The factual claim that the document lacks bonus information is not backed by the provided context, making it unsupported."
+            }
+        }
+    ]
+}

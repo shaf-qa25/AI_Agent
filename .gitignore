@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.env
+__pycache__/
+chroma_db/
+# Local database and memory
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+
+# Private PDFs and uploaded documents
+data/uploads/
+data/**/*.pdf
