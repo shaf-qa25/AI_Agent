@@ -1,22 +1,58 @@
 
 import hashlib
-import uuid
+import os
 
-import chromadb
+import psycopg
+from pgvector import Vector
+from pgvector.psycopg import register_vector
+from psycopg.types.json import Jsonb
 
 
 class VectorStore:
 
     def __init__(self, collection_name="company_documents"):
 
-        self.client = chromadb.PersistentClient(
-            path="./chroma_db"
-        )
+        self.database_url = os.getenv("DATABASE_URL")
 
-        self.collection = self.client.get_or_create_collection(
-            name=collection_name,
-            metadata={"hnsw:space": "cosine"}
-        )
+        if not self.database_url:
+            raise ValueError("DATABASE_URL environment variable is missing.")
+
+        self.collection_name = collection_name
+
+        self._initialize_database()
+
+    def _connect(self):
+        conn = psycopg.connect(self.database_url)
+        register_vector(conn)
+        return conn
+
+    def _initialize_database(self):
+
+        with self._connect() as conn:
+
+            conn.execute("""
+                CREATE EXTENSION IF NOT EXISTS vector;
+            """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS company_document_chunks (
+                    collection_name TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    document TEXT NOT NULL,
+                    embedding VECTOR(384) NOT NULL,
+                    metadata JSONB DEFAULT '{}'::jsonb,
+                    PRIMARY KEY (collection_name, id)
+                );
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_company_chunks_source
+                ON company_document_chunks
+                ((metadata ->> 'source'));
+            """)
+
+        print("Neon PostgreSQL Vector Store initialized!")
 
     def _generate_ids(self, chunks, metadatas):
 
@@ -55,27 +91,48 @@ class VectorStore:
                 "Chunks and metadata count must match."
             )
 
+        for embedding in embeddings:
+            if len(embedding) != 384:
+                raise ValueError(
+                    "Embedding dimension must be 384."
+                )
+
     def add_documents(self, chunks, embeddings, metadatas=None):
 
         if metadatas is None:
             metadatas = [{} for _ in chunks]
 
-        self._validate_documents(
-            chunks,
-            embeddings,
-            metadatas
-        )
+        self._validate_documents(chunks, embeddings, metadatas)
 
         ids = self._generate_ids(chunks, metadatas)
 
-        self.collection.upsert(
-            ids=ids,
-            documents=chunks,
-            embeddings=embeddings,
-            metadatas=metadatas
-        )
+        rows = [
+            (
+                self.collection_name,
+                doc_id,
+                chunk,
+                Vector(embedding),
+                Jsonb(metadata)
+            )
+            for doc_id, chunk, embedding, metadata
+            in zip(ids, chunks, embeddings, metadatas)
+        ]
 
-        print(f"Successfully stored {len(chunks)} chunks!")
+        with self._connect() as conn:
+
+            conn.executemany("""
+                INSERT INTO company_document_chunks
+                (collection_name, id, document, embedding, metadata)
+                VALUES (%s, %s, %s, %s, %s)
+
+                ON CONFLICT (collection_name, id)
+                DO UPDATE SET
+                    document = EXCLUDED.document,
+                    embedding = EXCLUDED.embedding,
+                    metadata = EXCLUDED.metadata;
+            """, rows)
+
+        print(f"Successfully stored {len(chunks)} chunks in Neon!")
 
     def replace_source_documents(
         self,
@@ -88,11 +145,7 @@ class VectorStore:
         if not source:
             raise ValueError("Source cannot be empty.")
 
-        self._validate_documents(
-            chunks,
-            embeddings,
-            metadatas
-        )
+        self._validate_documents(chunks, embeddings, metadatas)
 
         if any(
             metadata.get("source") != source
@@ -103,28 +156,51 @@ class VectorStore:
             )
 
         new_ids = self._generate_ids(chunks, metadatas)
-
-        existing = self.collection.get(
-            where={"source": source},
-            include=["metadatas"]
-        )
-
-        old_ids = set(existing["ids"])
         new_id_set = set(new_ids)
 
-        # First insert/update all new chunks.
-        self.collection.upsert(
-            ids=new_ids,
-            documents=chunks,
-            embeddings=embeddings,
-            metadatas=metadatas
-        )
+        rows = [
+            (
+                self.collection_name,
+                doc_id,
+                chunk,
+                Vector(embedding),
+                Jsonb(metadata)
+            )
+            for doc_id, chunk, embedding, metadata
+            in zip(new_ids, chunks, embeddings, metadatas)
+        ]
 
-        # Delete stale chunks only after successful upsert.
-        stale_ids = list(old_ids - new_id_set)
+        with self._connect() as conn:
 
-        if stale_ids:
-            self.collection.delete(ids=stale_ids)
+            existing = conn.execute("""
+                SELECT id
+                FROM company_document_chunks
+                WHERE collection_name = %s
+                AND metadata ->> 'source' = %s;
+            """, (self.collection_name, source)).fetchall()
+
+            old_ids = {row[0] for row in existing}
+            stale_ids = list(old_ids - new_id_set)
+
+            if rows:
+                conn.executemany("""
+                    INSERT INTO company_document_chunks
+                    (collection_name, id, document, embedding, metadata)
+                    VALUES (%s, %s, %s, %s, %s)
+
+                    ON CONFLICT (collection_name, id)
+                    DO UPDATE SET
+                        document = EXCLUDED.document,
+                        embedding = EXCLUDED.embedding,
+                        metadata = EXCLUDED.metadata;
+                """, rows)
+
+            if stale_ids:
+                conn.execute("""
+                    DELETE FROM company_document_chunks
+                    WHERE collection_name = %s
+                    AND id = ANY(%s);
+                """, (self.collection_name, stale_ids))
 
         print(
             f"Document '{source}' replaced successfully. "
@@ -137,52 +213,100 @@ class VectorStore:
         if not source:
             raise ValueError("Source cannot be empty.")
 
-        existing = self.collection.get(
-            where={"source": source},
-            include=["metadatas"]
-        )
+        with self._connect() as conn:
 
-        if existing["ids"]:
-            self.collection.delete(ids=existing["ids"])
+            result = conn.execute("""
+                DELETE FROM company_document_chunks
+                WHERE collection_name = %s
+                AND metadata ->> 'source' = %s;
+            """, (self.collection_name, source))
 
-        return len(existing["ids"])
+            deleted_count = result.rowcount
+
+        return deleted_count
 
     def search(self, query_embedding, top_k=3, source=None):
 
         if top_k <= 0:
             raise ValueError("top_k must be greater than zero.")
 
-        if self.collection.count() == 0:
-            return {
-                "ids": [[]],
-                "documents": [[]],
-                "metadatas": [[]],
-                "distances": [[]]
-            }
+        if len(query_embedding) != 384:
+            raise ValueError("Query embedding dimension must be 384.")
 
-        query_params = {
-            "query_embeddings": [query_embedding],
-            "n_results": min(
-                top_k,
-                self.collection.count()
-            )
+        with self._connect() as conn:
+
+            if source:
+                rows = conn.execute("""
+                    SELECT id, document, metadata,
+                           embedding <=> %s AS distance
+                    FROM company_document_chunks
+                    WHERE collection_name = %s
+                    AND metadata ->> 'source' = %s
+                    ORDER BY embedding <=> %s
+                    LIMIT %s;
+                """, (
+                    Vector(query_embedding),
+                    self.collection_name,
+                    source,
+                    Vector(query_embedding),
+                    top_k
+                )).fetchall()
+
+            else:
+                rows = conn.execute("""
+                    SELECT id, document, metadata,
+                           embedding <=> %s AS distance
+                    FROM company_document_chunks
+                    WHERE collection_name = %s
+                    ORDER BY embedding <=> %s
+                    LIMIT %s;
+                """, (
+                    Vector(query_embedding),
+                    self.collection_name,
+                    Vector(query_embedding),
+                    top_k
+                )).fetchall()
+
+        return {
+            "ids": [[row[0] for row in rows]],
+            "documents": [[row[1] for row in rows]],
+            "metadatas": [[row[2] for row in rows]],
+            "distances": [[float(row[3]) for row in rows]]
         }
-
-        if source:
-            query_params["where"] = {"source": source}
-
-        return self.collection.query(**query_params)
 
     def get_all_documents(self, source=None):
 
-        query_params = {
-            "include": ["documents", "metadatas"]
+        with self._connect() as conn:
+
+            if source:
+                rows = conn.execute("""
+                    SELECT id, document, metadata
+                    FROM company_document_chunks
+                    WHERE collection_name = %s
+                    AND metadata ->> 'source' = %s;
+                """, (self.collection_name, source)).fetchall()
+
+            else:
+                rows = conn.execute("""
+                    SELECT id, document, metadata
+                    FROM company_document_chunks
+                    WHERE collection_name = %s;
+                """, (self.collection_name,)).fetchall()
+
+        return {
+            "ids": [row[0] for row in rows],
+            "documents": [row[1] for row in rows],
+            "metadatas": [row[2] for row in rows]
         }
 
-        if source:
-            query_params["where"] = {"source": source}
-
-        return self.collection.get(**query_params)
-
     def get_collection_count(self):
-        return self.collection.count()
+
+        with self._connect() as conn:
+
+            result = conn.execute("""
+                SELECT COUNT(*)
+                FROM company_document_chunks
+                WHERE collection_name = %s;
+            """, (self.collection_name,)).fetchone()
+
+        return result[0]
