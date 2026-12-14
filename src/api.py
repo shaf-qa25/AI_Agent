@@ -1,6 +1,8 @@
 
 import json
 import logging
+import os
+import secrets
 import shutil
 import uuid
 
@@ -11,7 +13,8 @@ from fastapi import (
     FastAPI,
     HTTPException,
     UploadFile,
-    File
+    File,
+    Header
 )
 
 from fastapi.middleware.cors import CORSMiddleware
@@ -127,7 +130,7 @@ app = FastAPI(
         "with RAG, hallucination protection, session support "
         "and verified-answer streaming."
     ),
-    version="3.1.0",
+    version="3.2.0",
     lifespan=lifespan
 )
 
@@ -662,3 +665,95 @@ def list_documents():
         "total_documents": len(documents),
         "documents": documents
     }
+
+
+# ==================================================
+# TEMPORARY RETRIEVAL DEBUG ENDPOINT
+# ==================================================
+
+@app.get("/debug/search")
+def debug_search(
+    q: str,
+    x_debug_token: str | None = Header(
+        default=None,
+        alias="X-Debug-Token"
+    )
+):
+
+    expected_token = os.getenv("DEBUG_TOKEN")
+
+    if not expected_token:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Debug endpoint is disabled."
+        )
+
+    if (
+        not x_debug_token
+        or not secrets.compare_digest(
+            x_debug_token,
+            expected_token
+        )
+    ):
+
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid debug token."
+        )
+
+    if retriever is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Retriever is not initialized."
+        )
+
+    try:
+
+        source_filter = retriever._infer_source_filter(q)
+
+        results = retriever.search(
+            query=q,
+            top_k=10,
+            candidate_k=18,
+            diagnostics=True
+        )
+
+        return {
+            "query": q,
+            "source_filter": (
+                source_filter
+                if source_filter
+                else "All documents"
+            ),
+            "total_results": len(results),
+            "results": [
+                {
+                    "id": result.get("id"),
+                    "source": result.get(
+                        "metadata", {}
+                    ).get("source"),
+                    "page": result.get(
+                        "metadata", {}
+                    ).get("page"),
+                    "rerank_score": result.get(
+                        "rerank_score"
+                    ),
+                    "distance": result.get("distance"),
+                    "document": result.get("document")
+                }
+                for result in results
+            ]
+        }
+
+    except Exception:
+
+        logger.exception(
+            "Debug retrieval failed."
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Debug retrieval failed."
+        )
