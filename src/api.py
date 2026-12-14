@@ -140,7 +140,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
-        "http://127.0.0.1:5173"
+        "http://127.0.0.1:5173",
+        "https://ai-agent-neon-kappa.vercel.app"
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -338,8 +339,6 @@ def ask_question_stream(request: QuestionRequest):
 
         try:
 
-            # Send session metadata
-
             yield format_sse(
                 "metadata",
                 {
@@ -348,9 +347,6 @@ def ask_question_stream(request: QuestionRequest):
                 }
             )
 
-            # Execute complete RAG pipeline
-            # Answer is verified before streaming
-
             result = agent.run_with_metadata(
                 question=question,
                 session_id=session_id
@@ -358,8 +354,6 @@ def ask_question_stream(request: QuestionRequest):
 
             answer = result["answer"]
             sources = result["sources"]
-
-            # Stream verified answer in chunks
 
             for chunk in split_into_chunks(answer):
 
@@ -370,16 +364,12 @@ def ask_question_stream(request: QuestionRequest):
                     }
                 )
 
-            # Send source information
-
             yield format_sse(
                 "sources",
                 {
                     "sources": sources
                 }
             )
-
-            # Finish stream
 
             yield format_sse(
                 "done",
@@ -481,8 +471,6 @@ def upload_document(
 
     try:
 
-        # Save file and validate size
-
         total_size = 0
 
         with file_path.open("wb") as buffer:
@@ -514,8 +502,6 @@ def upload_document(
                 detail="Uploaded file is empty."
             )
 
-        # Validate PDF and extract text
-
         pages = DocumentLoader().load_pdf(
             file_path
         )
@@ -545,8 +531,6 @@ def upload_document(
         previous_count = (
             retriever.vector_store.get_collection_count()
         )
-
-        # Ingest PDF into ChromaDB
 
         try:
 
@@ -579,11 +563,7 @@ def upload_document(
                 detail="No chunks were added to the vector database."
             )
 
-        # Refresh existing retriever
-
         retriever.refresh_index()
-
-        # Rebuild tools using refreshed retriever
 
         compressor = ContextCompressor(
             cross_encoder_model=retriever.reranker.model
@@ -593,8 +573,6 @@ def upload_document(
             retriever=retriever,
             compressor=compressor
         )
-
-        # Update existing agent references
 
         agent.retriever = retriever
         agent.compressor = compressor
