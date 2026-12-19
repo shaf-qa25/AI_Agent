@@ -5,7 +5,7 @@ import re
 import threading
 
 from dotenv import load_dotenv
-from groq import Groq
+from groq import BadRequestError, Groq
 
 from hybrid_retriever import HybridRetriever
 from context_compressor import ContextCompressor
@@ -36,7 +36,11 @@ class AgentToolCaller:
                 "GROQ_API_KEY not found in .env file."
             )
 
-        self.client = Groq(api_key=api_key)
+        self.client = Groq(
+            api_key=api_key,
+            timeout=30.0,
+            max_retries=2
+        )
 
         self.model = (
             model
@@ -628,13 +632,22 @@ Instructions:
 
         for round_number in range(self.max_tool_rounds):
 
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=self.tools,
-                tool_choice="auto",
-                temperature=0
-            )
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    tools=self.tools,
+                    tool_choice="auto",
+                    temperature=0
+                )
+            except BadRequestError as error:
+                if "tool_use_failed" in str(error):
+                    print(
+                        "\nTool call validation failed; "
+                        "falling back to direct document search."
+                    )
+                    break
+                raise
 
             assistant_message = response.choices[0].message
             tool_calls = assistant_message.tool_calls
@@ -737,6 +750,13 @@ Instructions:
                         default=str
                     )
                 })
+
+            # Once document search has run, proceed directly to
+            # grounded generation + verification instead of making
+            # an extra tool-calling round (saves Groq tokens/latency
+            # and prevents hallucinated tool names like open_document).
+            if search_attempted:
+                break
 
         # ------------------------------------------
         # FALLBACK SEARCH

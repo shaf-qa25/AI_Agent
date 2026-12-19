@@ -174,7 +174,15 @@ function App() {
   async function checkBackend() {
     try {
       const response = await fetch(`${API_URL}/health`);
-      setApiOnline(response.ok);
+      if (!response.ok) {
+        setApiOnline(false);
+        return;
+      }
+
+      const data = await response.json();
+      setApiOnline(
+        data?.status === "healthy" && data?.agent_ready !== false
+      );
     } catch {
       setApiOnline(false);
     }
@@ -321,7 +329,14 @@ function App() {
 
         if (!dataLines.length) return;
 
-        let data: any;
+        let data: {
+          session_id?: string;
+          content?: string;
+          token?: string;
+          sources?: Source[];
+          message?: string;
+          error?: string;
+        } | Source[];
 
         try {
           data = JSON.parse(dataLines.join("\n"));
@@ -330,14 +345,16 @@ function App() {
         }
 
         if (eventName === "metadata") {
-          if (data.session_id) {
+          if (!Array.isArray(data) && data.session_id) {
             updateChat(chatId, (current) => ({
               ...current,
-              sessionId: data.session_id,
+              sessionId: data.session_id ?? null,
             }));
           }
         } else if (eventName === "token") {
-          const token = data.content ?? data.token ?? "";
+          const token = Array.isArray(data)
+            ? ""
+            : (data.content ?? data.token ?? "");
 
           updateAssistant((message) => ({
             ...message,
@@ -353,14 +370,17 @@ function App() {
             sources,
           }));
         } else if (eventName === "done") {
-          if (data.session_id) {
+          if (!Array.isArray(data) && data.session_id) {
             updateChat(chatId, (current) => ({
               ...current,
-              sessionId: data.session_id,
+              sessionId: data.session_id ?? null,
             }));
           }
         } else if (eventName === "error") {
-          throw new Error(data.message || data.error || "Backend error");
+          const errorText = Array.isArray(data)
+            ? "Backend error"
+            : (data.message || data.error || "Backend error");
+          throw new Error(errorText);
         }
       }
 
@@ -434,10 +454,21 @@ function App() {
         body: formData,
       });
 
-      const result = await response.json();
+      const rawBody = await response.text();
+      let result: { detail?: string; message?: string } = {};
+
+      if (rawBody) {
+        try {
+          result = JSON.parse(rawBody);
+        } catch {
+          result = { message: rawBody };
+        }
+      }
 
       if (!response.ok) {
-        throw new Error(result.detail || result.message || "Upload failed.");
+        throw new Error(
+          result.detail || result.message || `Upload failed (${response.status}).`
+        );
       }
 
       setUploadMessage(

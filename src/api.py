@@ -22,6 +22,7 @@ from fastapi import (
 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from groq import APIConnectionError, APITimeoutError, RateLimitError
 from pydantic import BaseModel, Field
 
 from hybrid_retriever import HybridRetriever
@@ -155,6 +156,9 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "https://ai-agent-neon-kappa.vercel.app"
     ],
+    allow_origin_regex=(
+        r"^https://ai-agent-[a-z0-9-]+-shafqa-fatmas-projects\.vercel\.app$"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"]
@@ -306,6 +310,42 @@ def ask_question(request: QuestionRequest):
             "sources": result["sources"]
         }
 
+    except RateLimitError:
+
+        logger.warning(
+            "Groq rate limit reached | session_id=%s",
+            session_id
+        )
+
+        raise HTTPException(
+            status_code=429,
+            detail="The AI service is temporarily rate-limited. Please retry in a few seconds."
+        )
+
+    except APITimeoutError:
+
+        logger.warning(
+            "Groq request timed out | session_id=%s",
+            session_id
+        )
+
+        raise HTTPException(
+            status_code=504,
+            detail="The AI service timed out. Please try again."
+        )
+
+    except APIConnectionError:
+
+        logger.warning(
+            "Groq connection failed | session_id=%s",
+            session_id
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Could not reach the AI service. Please try again shortly."
+        )
+
     except ValueError as error:
 
         raise HTTPException(
@@ -402,6 +442,56 @@ def ask_question_stream(request: QuestionRequest):
             logger.info(
                 "Streaming request completed | session_id=%s",
                 session_id
+            )
+
+        except RateLimitError:
+
+            logger.warning(
+                "Streaming Groq rate limit reached | session_id=%s",
+                session_id
+            )
+
+            yield format_sse(
+                "error",
+                {
+                    "message": (
+                        "The AI service is temporarily rate-limited. "
+                        "Please retry in a few seconds."
+                    )
+                }
+            )
+
+        except APITimeoutError:
+
+            logger.warning(
+                "Streaming Groq request timed out | session_id=%s",
+                session_id
+            )
+
+            yield format_sse(
+                "error",
+                {
+                    "message": (
+                        "The AI service timed out. Please try again."
+                    )
+                }
+            )
+
+        except APIConnectionError:
+
+            logger.warning(
+                "Streaming Groq connection failed | session_id=%s",
+                session_id
+            )
+
+            yield format_sse(
+                "error",
+                {
+                    "message": (
+                        "Could not reach the AI service. "
+                        "Please try again shortly."
+                    )
+                }
             )
 
         except Exception:
@@ -638,6 +728,10 @@ def upload_document(
             file.file.close()
 
             file_path.unlink(
+                missing_ok=True
+            )
+
+            ingestion_path.unlink(
                 missing_ok=True
             )
 
