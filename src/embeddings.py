@@ -5,6 +5,34 @@ import os
 import re
 
 
+LIGHTWEIGHT_MODEL_ID = "hash-v1-384"
+
+STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "am", "do", "does", "did", "have", "has", "had", "will", "would",
+    "shall", "should", "may", "might", "can", "could", "must",
+    "of", "in", "on", "at", "to", "for", "with", "by", "from", "about",
+    "as", "into", "like", "through", "after", "over", "between", "out",
+    "against", "during", "without", "before", "under", "around", "among",
+    "and", "or", "but", "if", "while", "then", "so", "than", "too", "very",
+    "what", "who", "whom", "whose", "which", "when", "where", "why", "how",
+    "this", "that", "these", "those", "it", "its", "they", "them", "their",
+    "we", "us", "our", "you", "your", "he", "him", "his", "she", "her",
+    "me", "my", "i", "any", "some", "many", "much", "tell", "give", "s", "t"
+})
+
+
+def extract_tokens(text, remove_stopwords=False):
+
+    tokens = re.findall(r"\b\w+\b", text.lower())
+
+    if remove_stopwords:
+        filtered = [token for token in tokens if token not in STOPWORDS]
+        return filtered if filtered else tokens
+
+    return tokens
+
+
 class EmbeddingGenerator:
 
     def __init__(
@@ -17,6 +45,10 @@ class EmbeddingGenerator:
 
         self.dimensions = 384
         self.model = None
+        self.model_name = model_name
+        self.model_id = (
+            LIGHTWEIGHT_MODEL_ID if self.lightweight else model_name
+        )
 
         if self.lightweight:
             print("Using lightweight feature-hashing embeddings.")
@@ -27,11 +59,11 @@ class EmbeddingGenerator:
             self.model = SentenceTransformer(model_name)
             print("Embedding model loaded successfully!")
 
-    def _hash_embedding(self, text):
+    def _hash_embedding(self, text, remove_stopwords=False):
 
         vector = [0.0] * self.dimensions
 
-        tokens = re.findall(r"\b\w+\b", text.lower())
+        tokens = extract_tokens(text, remove_stopwords=remove_stopwords)
 
         for token in tokens:
 
@@ -58,7 +90,7 @@ class EmbeddingGenerator:
             raise ValueError("Text cannot be empty.")
 
         if self.lightweight:
-            return self._hash_embedding(text)
+            return self._hash_embedding(text, remove_stopwords=False)
 
         embedding = self.model.encode(
             text,
@@ -66,6 +98,16 @@ class EmbeddingGenerator:
         )
 
         return embedding.tolist()
+
+    def generate_query_embedding(self, text):
+
+        if not text or not text.strip():
+            raise ValueError("Text cannot be empty.")
+
+        if self.lightweight:
+            return self._hash_embedding(text, remove_stopwords=True)
+
+        return self.generate_embedding(text)
 
     def generate_embeddings(self, texts, batch_size=32):
 
