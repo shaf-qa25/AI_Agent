@@ -4,7 +4,7 @@ from pathlib import Path
 
 from rank_bm25 import BM25Okapi
 
-from embeddings import EmbeddingGenerator
+from embeddings import EmbeddingGenerator, extract_tokens
 from vector_store import VectorStore
 from reranker import CrossEncoderReranker
 
@@ -53,15 +53,27 @@ class HybridRetriever:
 
     def __init__(self, source=None):
 
-        self.vector_store = VectorStore()
         self.embedding_generator = EmbeddingGenerator()
+        self.vector_store = VectorStore(
+            embedding_model=self.embedding_generator.model_id
+        )
         self.reranker = CrossEncoderReranker()
+
+        self.lightweight = self.embedding_generator.lightweight
 
         # Explicit source overrides automatic source detection.
         self.source = source
 
-        self.max_cosine_distance = 0.80
-        self.min_rerank_score = -6.0
+        if self.lightweight:
+            # Sparse feature-hashing cosine distances exceed 0.80 even for
+            # exact keyword matches (e.g. "Who is Shafqa?"), and lexical
+            # rerank scores are in [0.0, 1.0]. Filter by meaningful lexical
+            # overlap instead of neural logits/distances.
+            self.max_cosine_distance = None
+            self.min_rerank_score = 0.25
+        else:
+            self.max_cosine_distance = 0.80
+            self.min_rerank_score = -6.0
 
         self.documents = []
         self.metadatas = []
@@ -79,6 +91,13 @@ class HybridRetriever:
         return re.findall(
             r"\b\w+\b",
             text.lower()
+        )
+
+    def _bm25_tokenize(self, text):
+
+        return extract_tokens(
+            text,
+            remove_stopwords=self.lightweight
         )
 
     def refresh_index(self):
@@ -110,7 +129,7 @@ class HybridRetriever:
         }
 
         tokenized_corpus = [
-            self._tokenize(document)
+            self._bm25_tokenize(document)
             for document in self.documents
         ]
 
@@ -224,13 +243,14 @@ class HybridRetriever:
         # STEP 2: Semantic Retrieval.
 
         query_embedding = (
-            self.embedding_generator.generate_embedding(query)
+            self.embedding_generator.generate_query_embedding(query)
         )
 
         semantic_results = self.vector_store.search(
             query_embedding=query_embedding,
             top_k=min(candidate_k, len(self.documents)),
-            source=selected_source
+            source=selected_source,
+            embedding_model=self.embedding_generator.model_id
         )
 
         semantic_ids = (
@@ -259,7 +279,7 @@ class HybridRetriever:
 
         # STEP 3: BM25 Retrieval.
 
-        query_tokens = self._tokenize(query)
+        query_tokens = self._bm25_tokenize(query)
 
         bm25_scores = (
             self.bm25.get_scores(query_tokens)
@@ -347,6 +367,7 @@ class HybridRetriever:
 
             if (
                 not diagnostics
+                and self.max_cosine_distance is not None
                 and cosine_distance is not None
                 and cosine_distance > self.max_cosine_distance
             ):

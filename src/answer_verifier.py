@@ -17,8 +17,12 @@ class AnswerVerifier:
         if not api_key:
             raise ValueError("GROQ_API_KEY not found in .env file.")
 
-        self.client = Groq(api_key=api_key)
-        self.model = model or os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b"
+        self.client = Groq(
+            api_key=api_key,
+            timeout=30.0,
+            max_retries=2
+        )
+        self.model = model or os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b"
 
         self.fallback_response = (
             "I couldn't verify sufficient information "

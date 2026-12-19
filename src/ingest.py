@@ -1,13 +1,21 @@
 
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from document_loader import DocumentLoader
 from text_splitter import TextSplitter
 from embeddings import EmbeddingGenerator
 from vector_store import VectorStore
 
 
-def ingest_pdf(file_path):
+def ingest_pdf(
+    file_path,
+    embedding_generator=None,
+    vector_store=None
+):
+
+    load_dotenv()
 
     file_path = Path(file_path)
 
@@ -62,7 +70,8 @@ def ingest_pdf(file_path):
     print(f"Extracted {len(chunks)} chunks.")
 
     # STEP 3: Generate embeddings in batches
-    embedding_generator = EmbeddingGenerator()
+    if embedding_generator is None:
+        embedding_generator = EmbeddingGenerator()
 
     embeddings = embedding_generator.generate_embeddings(
         chunks,
@@ -72,14 +81,23 @@ def ingest_pdf(file_path):
     print(f"Generated {len(embeddings)} embeddings.")
 
     # STEP 4: Replace existing document chunks
-    vector_store = VectorStore()
+    owns_vector_store = vector_store is None
+    if owns_vector_store:
+        vector_store = VectorStore(
+            embedding_model=embedding_generator.model_id
+        )
 
-    vector_store.replace_source_documents(
-        source=source,
-        chunks=chunks,
-        embeddings=embeddings,
-        metadatas=metadatas
-    )
+    try:
+        vector_store.replace_source_documents(
+            source=source,
+            chunks=chunks,
+            embeddings=embeddings,
+            metadatas=metadatas,
+            embedding_model=embedding_generator.model_id
+        )
+    finally:
+        if owns_vector_store:
+            vector_store.close()
 
     print(f"\nIngestion completed: {source}")
 

@@ -1,16 +1,31 @@
 
 import hashlib
 import os
+import threading
 
 import psycopg
+from dotenv import load_dotenv
 from pgvector import Vector
 from pgvector.psycopg import register_vector
 from psycopg.types.json import Jsonb
 
+from embeddings import LIGHTWEIGHT_MODEL_ID
+
 
 class VectorStore:
 
-    def __init__(self, collection_name="company_documents"):
+    EMBEDDING_DIM = 384
+    CONNECT_TIMEOUT_SECONDS = 10
+    SPARSE_ZERO_THRESHOLD = 50
+    DENSE_LEGACY_MODEL_ID = "dense-384"
+
+    def __init__(
+        self,
+        collection_name="company_documents",
+        embedding_model=None
+    ):
+
+        load_dotenv()
 
         self.database_url = os.getenv("DATABASE_URL")
 
@@ -20,18 +35,182 @@ class VectorStore:
             )
 
         self.collection_name = collection_name
+        self.embedding_model = embedding_model
+        self._conn = None
+        self._lock = threading.Lock()
 
         self._initialize_database()
 
-    def _connect(self):
-        conn = psycopg.connect(self.database_url)
+    def _open_connection(self):
+        conn = psycopg.connect(
+            self.database_url,
+            connect_timeout=self.CONNECT_TIMEOUT_SECONDS
+        )
         register_vector(conn)
         return conn
 
+    def _get_connection(self):
+        if self._conn is None or self._conn.closed or self._conn.broken:
+            self._close_connection_unlocked()
+            self._conn = self._open_connection()
+        return self._conn
+
+    def _close_connection_unlocked(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def close(self):
+        with self._lock:
+            self._close_connection_unlocked()
+
+    def _run_in_transaction(self, operation):
+        with self._lock:
+            last_error = None
+            for attempt in range(2):
+                try:
+                    conn = self._get_connection()
+                    with conn.transaction():
+                        return operation(conn)
+                except (
+                    psycopg.OperationalError,
+                    psycopg.InterfaceError
+                ) as error:
+                    last_error = error
+                    self._close_connection_unlocked()
+                    if attempt == 1:
+                        raise
+            raise last_error
+
+    @staticmethod
+    def _is_sparse_embedding(embedding):
+        if hasattr(embedding, "to_list"):
+            values = embedding.to_list()
+        elif hasattr(embedding, "tolist"):
+            values = embedding.tolist()
+        else:
+            values = embedding
+        zero_count = sum(1 for value in values if value == 0.0)
+        return zero_count > VectorStore.SPARSE_ZERO_THRESHOLD
+
+    @staticmethod
+    def _models_compatible(recorded_model, requested_model):
+        if recorded_model == requested_model:
+            return True
+        if recorded_model == VectorStore.DENSE_LEGACY_MODEL_ID:
+            return requested_model != LIGHTWEIGHT_MODEL_ID
+        if requested_model == VectorStore.DENSE_LEGACY_MODEL_ID:
+            return recorded_model != LIGHTWEIGHT_MODEL_ID
+        return False
+
+    def _detect_existing_embedding_model(self, conn):
+        rows = conn.execute("""
+            SELECT embedding, metadata ->> 'embedding_model'
+            FROM company_document_chunks
+            WHERE collection_name = %s;
+        """, (
+            self.collection_name,
+        )).fetchall()
+
+        if not rows:
+            return None
+
+        detected_kinds = set()
+        recorded_models = set()
+
+        for embedding, meta_model in rows:
+            if meta_model:
+                recorded_models.add(meta_model)
+            kind = (
+                LIGHTWEIGHT_MODEL_ID
+                if self._is_sparse_embedding(embedding)
+                else self.DENSE_LEGACY_MODEL_ID
+            )
+            detected_kinds.add(kind)
+
+        if len(detected_kinds) > 1:
+            raise ValueError(
+                f"Collection '{self.collection_name}' already contains mixed "
+                f"embedding spaces ({sorted(detected_kinds)}). "
+                "Refusing to read or write incompatible vectors."
+            )
+
+        if len(recorded_models) > 1:
+            raise ValueError(
+                f"Collection '{self.collection_name}' already contains mixed "
+                f"embedding models ({sorted(recorded_models)}). "
+                "Refusing to read or write incompatible vectors."
+            )
+
+        if recorded_models:
+            return next(iter(recorded_models))
+
+        return next(iter(detected_kinds))
+
+    def _ensure_embedding_compatibility(self, conn, embedding_model=None):
+        requested = embedding_model or self.embedding_model
+
+        record = conn.execute("""
+            SELECT embedding_model, embedding_dim
+            FROM vector_store_collections
+            WHERE collection_name = %s;
+        """, (
+            self.collection_name,
+        )).fetchone()
+
+        if record is None:
+            detected = self._detect_existing_embedding_model(conn)
+            model_to_record = detected or requested
+            if model_to_record is not None:
+                conn.execute("""
+                    INSERT INTO vector_store_collections
+                    (collection_name, embedding_model, embedding_dim)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (collection_name) DO NOTHING;
+                """, (
+                    self.collection_name,
+                    model_to_record,
+                    self.EMBEDDING_DIM
+                ))
+            recorded_model = model_to_record
+            recorded_dim = self.EMBEDDING_DIM
+        else:
+            recorded_model, recorded_dim = record
+
+        if recorded_dim != self.EMBEDDING_DIM:
+            raise ValueError(
+                f"Embedding dimension mismatch for collection "
+                f"'{self.collection_name}': expected {recorded_dim}, "
+                f"got {self.EMBEDDING_DIM}."
+            )
+
+        if requested and recorded_model and not self._models_compatible(
+            recorded_model, requested
+        ):
+            raise ValueError(
+                f"Embedding model mismatch for collection "
+                f"'{self.collection_name}': stored vectors use "
+                f"'{recorded_model}', but current runtime is using "
+                f"'{requested}'. Set AI_LIGHTWEIGHT_MODE consistently or "
+                "use a separate collection name. Refusing to mix dense and "
+                "feature-hashing embeddings."
+            )
+
+        return recorded_model
+
+    def get_embedding_model(self):
+        return self._run_in_transaction(
+            lambda conn: self._ensure_embedding_compatibility(
+                conn, self.embedding_model
+            )
+        )
+
     def _initialize_database(self):
 
-        with self._connect() as conn:
-
+        def _init(conn):
             conn.execute("""
                 CREATE EXTENSION IF NOT EXISTS vector;
             """)
@@ -53,6 +232,20 @@ class VectorStore:
                 ON company_document_chunks
                 ((metadata ->> 'source'));
             """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vector_store_collections (
+                    collection_name TEXT PRIMARY KEY,
+                    embedding_model TEXT NOT NULL,
+                    embedding_dim INTEGER NOT NULL
+                );
+            """)
+
+            self._ensure_embedding_compatibility(
+                conn, self.embedding_model
+            )
+
+        self._run_in_transaction(_init)
 
         print("Neon PostgreSQL Vector Store initialized!")
 
@@ -118,7 +311,23 @@ class VectorStore:
                     metadata = EXCLUDED.metadata;
             """, rows)
 
-    def add_documents(self, chunks, embeddings, metadatas=None):
+    def _with_embedding_metadata(self, metadatas, embedding_model):
+        if not embedding_model:
+            return metadatas
+        enriched = []
+        for metadata in metadatas:
+            copy = dict(metadata)
+            copy["embedding_model"] = embedding_model
+            enriched.append(copy)
+        return enriched
+
+    def add_documents(
+        self,
+        chunks,
+        embeddings,
+        metadatas=None,
+        embedding_model=None
+    ):
 
         if metadatas is None:
             metadatas = [{} for _ in chunks]
@@ -129,6 +338,10 @@ class VectorStore:
             metadatas
         )
 
+        effective_model = embedding_model or self.embedding_model
+        stored_metadatas = self._with_embedding_metadata(
+            metadatas, effective_model
+        )
         ids = self._generate_ids(chunks, metadatas)
 
         rows = [
@@ -140,11 +353,14 @@ class VectorStore:
                 Jsonb(metadata)
             )
             for doc_id, chunk, embedding, metadata
-            in zip(ids, chunks, embeddings, metadatas)
+            in zip(ids, chunks, embeddings, stored_metadatas)
         ]
 
-        with self._connect() as conn:
+        def _write(conn):
+            self._ensure_embedding_compatibility(conn, effective_model)
             self._insert_rows(conn, rows)
+
+        self._run_in_transaction(_write)
 
         print(
             f"Successfully stored {len(chunks)} chunks in Neon!"
@@ -155,7 +371,8 @@ class VectorStore:
         source,
         chunks,
         embeddings,
-        metadatas
+        metadatas,
+        embedding_model=None
     ):
 
         if not source:
@@ -186,6 +403,10 @@ class VectorStore:
                 "All metadata sources must match the target source."
             )
 
+        effective_model = embedding_model or self.embedding_model
+        stored_metadatas = self._with_embedding_metadata(
+            metadatas, effective_model
+        )
         new_ids = self._generate_ids(chunks, metadatas)
         new_id_set = set(new_ids)
 
@@ -198,10 +419,11 @@ class VectorStore:
                 Jsonb(metadata)
             )
             for doc_id, chunk, embedding, metadata
-            in zip(new_ids, chunks, embeddings, metadatas)
+            in zip(new_ids, chunks, embeddings, stored_metadatas)
         ]
 
-        with self._connect() as conn:
+        def _replace(conn):
+            self._ensure_embedding_compatibility(conn, effective_model)
 
             existing = conn.execute("""
                 SELECT id
@@ -219,7 +441,6 @@ class VectorStore:
             self._insert_rows(conn, rows)
 
             if stale_ids:
-
                 conn.execute("""
                     DELETE FROM company_document_chunks
                     WHERE collection_name = %s
@@ -228,6 +449,10 @@ class VectorStore:
                     self.collection_name,
                     stale_ids
                 ))
+
+            return stale_ids
+
+        stale_ids = self._run_in_transaction(_replace)
 
         print(
             f"Document '{source}' replaced successfully. "
@@ -240,8 +465,7 @@ class VectorStore:
         if not source:
             raise ValueError("Source cannot be empty.")
 
-        with self._connect() as conn:
-
+        def _delete(conn):
             result = conn.execute("""
                 DELETE FROM company_document_chunks
                 WHERE collection_name = %s
@@ -250,28 +474,35 @@ class VectorStore:
                 self.collection_name,
                 source
             ))
+            return result.rowcount
 
-            deleted_count = result.rowcount
+        return self._run_in_transaction(_delete)
 
-        return deleted_count
-
-    def search(self, query_embedding, top_k=3, source=None):
+    def search(
+        self,
+        query_embedding,
+        top_k=3,
+        source=None,
+        embedding_model=None
+    ):
 
         if top_k <= 0:
             raise ValueError(
                 "top_k must be greater than zero."
             )
 
-        if len(query_embedding) != 384:
+        if len(query_embedding) != self.EMBEDDING_DIM:
             raise ValueError(
-                "Query embedding dimension must be 384."
+                f"Query embedding dimension must be {self.EMBEDDING_DIM}."
             )
 
-        with self._connect() as conn:
+        effective_model = embedding_model or self.embedding_model
+
+        def _query(conn):
+            self._ensure_embedding_compatibility(conn, effective_model)
 
             if source:
-
-                rows = conn.execute("""
+                return conn.execute("""
                     SELECT id, document, metadata,
                            embedding <=> %s AS distance
                     FROM company_document_chunks
@@ -287,21 +518,21 @@ class VectorStore:
                     top_k
                 )).fetchall()
 
-            else:
+            return conn.execute("""
+                SELECT id, document, metadata,
+                       embedding <=> %s AS distance
+                FROM company_document_chunks
+                WHERE collection_name = %s
+                ORDER BY embedding <=> %s
+                LIMIT %s;
+            """, (
+                Vector(query_embedding),
+                self.collection_name,
+                Vector(query_embedding),
+                top_k
+            )).fetchall()
 
-                rows = conn.execute("""
-                    SELECT id, document, metadata,
-                           embedding <=> %s AS distance
-                    FROM company_document_chunks
-                    WHERE collection_name = %s
-                    ORDER BY embedding <=> %s
-                    LIMIT %s;
-                """, (
-                    Vector(query_embedding),
-                    self.collection_name,
-                    Vector(query_embedding),
-                    top_k
-                )).fetchall()
+        rows = self._run_in_transaction(_query)
 
         return {
             "ids": [[row[0] for row in rows]],
@@ -314,11 +545,9 @@ class VectorStore:
 
     def get_all_documents(self, source=None):
 
-        with self._connect() as conn:
-
+        def _fetch(conn):
             if source:
-
-                rows = conn.execute("""
+                return conn.execute("""
                     SELECT id, document, metadata
                     FROM company_document_chunks
                     WHERE collection_name = %s
@@ -328,15 +557,15 @@ class VectorStore:
                     source
                 )).fetchall()
 
-            else:
+            return conn.execute("""
+                SELECT id, document, metadata
+                FROM company_document_chunks
+                WHERE collection_name = %s;
+            """, (
+                self.collection_name,
+            )).fetchall()
 
-                rows = conn.execute("""
-                    SELECT id, document, metadata
-                    FROM company_document_chunks
-                    WHERE collection_name = %s;
-                """, (
-                    self.collection_name,
-                )).fetchall()
+        rows = self._run_in_transaction(_fetch)
 
         return {
             "ids": [row[0] for row in rows],
@@ -346,8 +575,7 @@ class VectorStore:
 
     def get_collection_count(self):
 
-        with self._connect() as conn:
-
+        def _count(conn):
             result = conn.execute("""
                 SELECT COUNT(*)
                 FROM company_document_chunks
@@ -355,5 +583,6 @@ class VectorStore:
             """, (
                 self.collection_name,
             )).fetchone()
+            return result[0]
 
-        return result[0]
+        return self._run_in_transaction(_count)

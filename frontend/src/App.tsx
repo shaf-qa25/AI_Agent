@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Plus, MessageSquare, PanelLeftClose, PanelLeftOpen,
   Send, Paperclip, FileText, ChevronDown, ChevronRight,
@@ -9,8 +9,10 @@ import {
 import "./App.css";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const ACTIVE_CHAT_STORAGE_KEY = "aicompany_active_chat_id";
 
 type Source = {
+  source?: string;
   filename?: string;
   file_name?: string;
   name?: string;
@@ -34,13 +36,60 @@ type Chat = {
   title: string;
   messages: Message[];
   sessionId: string | null;
+  messagesLoaded?: boolean;
 };
+
+type ConversationApiItem = {
+  id: string;
+  session_id?: string;
+  title: string;
+  created_at?: string;
+  updated_at?: string;
+  message_count?: number;
+};
+
+type MessageApiItem = {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant";
+  content: string;
+  sources?: Source[];
+  status?: string;
+  created_at?: string;
+};
+
+function readStoredActiveChatId(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActiveChatId(chatId: string | null) {
+  try {
+    if (chatId) {
+      window.localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, chatId);
+    } else {
+      window.localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted browsing contexts.
+  }
+}
+
+function deriveChatTitle(text: string): string {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (!cleaned) return "New chat";
+  return cleaned.length <= 60 ? cleaned : `${cleaned.slice(0, 60).trimEnd()}...`;
+}
 
 type DocumentItem = {
   filename?: string;
   file_name?: string;
   name?: string;
-  pages?: number;
+  pages_indexed?: number;
+  pages?: number | number[];
   chunks?: number;
 };
 
@@ -153,26 +202,158 @@ function App() {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [uploadMessage, setUploadMessage] = useState("");
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
+  const [isLoadingChats, setIsLoadingChats] = useState(true);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [chatError, setChatError] = useState("");
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const didInitRef = useRef(false);
+  const shouldInstantScrollRef = useRef(true);
 
   const activeChat = chats.find((chat) => chat.id === activeChatId);
+  const showChatSkeleton =
+    isLoadingChats ||
+    isLoadingMessages ||
+    Boolean(activeChat && activeChat.messagesLoaded === false);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeChat?.messages]);
+    if (showChatSkeleton || showDocuments) return;
+    if (!activeChat?.messages.length) return;
+    const behavior: ScrollBehavior = shouldInstantScrollRef.current
+      ? "auto"
+      : "smooth";
+    shouldInstantScrollRef.current = false;
+    bottomRef.current?.scrollIntoView({ behavior });
+  }, [activeChat?.id, activeChat?.messages, showChatSkeleton, showDocuments]);
+
+  const fetchMessagesForChat = useCallback(
+    async (chatId: string): Promise<Message[] | null> => {
+      const response = await fetch(
+        `${API_URL}/conversations/${encodeURIComponent(chatId)}/messages`
+      );
+      if (!response.ok) return null;
+
+      const data: { messages?: MessageApiItem[] } = await response.json();
+      return (data.messages || []).map((msg) => ({
+        id: msg.id,
+        role: msg.role,
+        content: msg.content,
+        sources: Array.isArray(msg.sources) ? msg.sources : [],
+        loading: false,
+      }));
+    },
+    []
+  );
+
+  const loadConversationMessages = useCallback(
+    async (chatId: string): Promise<Message[] | null> => {
+      try {
+        const loadedMessages = await fetchMessagesForChat(chatId);
+        if (loadedMessages === null) return null;
+
+        shouldInstantScrollRef.current = true;
+        setChats((previous) =>
+          previous.map((chat) =>
+            chat.id === chatId
+              ? {
+                ...chat,
+                messages: loadedMessages,
+                messagesLoaded: true,
+              }
+              : chat
+          )
+        );
+        return loadedMessages;
+      } catch {
+        setChatError("Failed to load conversation messages.");
+        return null;
+      }
+    },
+    [fetchMessagesForChat]
+  );
+
+  const loadConversations = useCallback(async () => {
+    setIsLoadingChats(true);
+    setChatError("");
+
+    try {
+      const response = await fetch(`${API_URL}/conversations`);
+      if (!response.ok) {
+        setChatError("Unable to load saved conversations.");
+        return;
+      }
+
+      const data: { conversations?: ConversationApiItem[] } = await response.json();
+      const items = data.conversations || [];
+
+      if (items.length === 0) {
+        setChats([]);
+        setActiveChatId(null);
+        writeStoredActiveChatId(null);
+        return;
+      }
+
+      const storedId = readStoredActiveChatId();
+      const nextActive =
+        storedId && items.some((item) => item.id === storedId)
+          ? storedId
+          : items[0].id;
+
+      // Fetch active chat messages BEFORE committing state so the welcome
+      // screen never flashes and sidebar + thread hydrate in one render.
+      let activeMessages: Message[] = [];
+      let activeMessagesLoaded = false;
+      try {
+        const fetched = await fetchMessagesForChat(nextActive);
+        if (fetched !== null) {
+          activeMessages = fetched;
+          activeMessagesLoaded = true;
+        }
+      } catch {
+        setChatError("Failed to load conversation messages.");
+      }
+
+      const loadedChats: Chat[] = items.map((item) => ({
+        id: item.id,
+        title: item.title || "New chat",
+        messages: item.id === nextActive ? activeMessages : [],
+        sessionId: item.session_id || item.id,
+        messagesLoaded: item.id === nextActive ? activeMessagesLoaded : false,
+      }));
+
+      shouldInstantScrollRef.current = true;
+      setChats(loadedChats);
+      setActiveChatId(nextActive);
+      writeStoredActiveChatId(nextActive);
+    } catch {
+      setChatError("Unable to reach server to load conversations.");
+    } finally {
+      setIsLoadingChats(false);
+    }
+  }, [fetchMessagesForChat]);
 
   useEffect(() => {
+    if (didInitRef.current) return;
+    didInitRef.current = true;
     checkBackend();
     loadDocuments();
-  }, []);
+    loadConversations();
+  }, [loadConversations]);
 
   async function checkBackend() {
     try {
       const response = await fetch(`${API_URL}/health`);
-      setApiOnline(response.ok);
+      if (!response.ok) {
+        setApiOnline(false);
+        return;
+      }
+
+      const data = await response.json();
+      setApiOnline(
+        data?.status === "healthy" && data?.agent_ready !== false
+      );
     } catch {
       setApiOnline(false);
     }
@@ -190,19 +371,59 @@ function App() {
     }
   }
 
-  function createNewChat() {
-    const chat: Chat = {
-      id: crypto.randomUUID(),
-      title: "New chat",
-      messages: [],
-      sessionId: null,
-    };
+  async function createConversationOnServer(title = "New chat"): Promise<Chat> {
+    const response = await fetch(`${API_URL}/conversations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
 
-    setChats((previous) => [chat, ...previous]);
-    setActiveChatId(chat.id);
+    if (!response.ok) {
+      throw new Error(`Failed to create conversation (${response.status})`);
+    }
+
+    const created: ConversationApiItem = await response.json();
+    return {
+      id: created.id,
+      title: created.title || title,
+      messages: [],
+      sessionId: created.session_id || created.id,
+      messagesLoaded: true,
+    };
+  }
+
+  async function createNewChat() {
+    setChatError("");
+
+    try {
+      const chat = await createConversationOnServer("New chat");
+      setChats((previous) => [chat, ...previous.filter((item) => item.id !== chat.id)]);
+      setActiveChatId(chat.id);
+      writeStoredActiveChatId(chat.id);
+      setShowDocuments(false);
+      setInput("");
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    } catch {
+      setChatError("Could not create a new chat. Check backend connection.");
+    }
+  }
+
+  async function selectChat(chatId: string) {
+    shouldInstantScrollRef.current = true;
+    setActiveChatId(chatId);
+    writeStoredActiveChatId(chatId);
     setShowDocuments(false);
-    setInput("");
-    setTimeout(() => textareaRef.current?.focus(), 50);
+    setChatError("");
+
+    const existing = chats.find((chat) => chat.id === chatId);
+    if (!existing?.messagesLoaded) {
+      setIsLoadingMessages(true);
+      try {
+        await loadConversationMessages(chatId);
+      } finally {
+        setIsLoadingMessages(false);
+      }
+    }
   }
 
   function updateChat(chatId: string, updater: (chat: Chat) => Chat) {
@@ -211,12 +432,32 @@ function App() {
     );
   }
 
-  function deleteChat(chatId: string) {
-    const remaining = chats.filter((chat) => chat.id !== chatId);
-    setChats(remaining);
+  async function deleteChat(chatId: string) {
+    setChatError("");
 
-    if (activeChatId === chatId) {
-      setActiveChatId(remaining[0]?.id || null);
+    try {
+      const response = await fetch(
+        `${API_URL}/conversations/${encodeURIComponent(chatId)}`,
+        { method: "DELETE" }
+      );
+
+      if (!response.ok && response.status !== 404) {
+        throw new Error(`Delete failed (${response.status})`);
+      }
+
+      const remaining = chats.filter((chat) => chat.id !== chatId);
+      setChats(remaining);
+
+      if (activeChatId === chatId) {
+        const nextId = remaining[0]?.id || null;
+        setActiveChatId(nextId);
+        writeStoredActiveChatId(nextId);
+        if (nextId && !remaining[0]?.messagesLoaded) {
+          await loadConversationMessages(nextId);
+        }
+      }
+    } catch {
+      setChatError("Could not delete conversation. Please try again.");
     }
   }
 
@@ -224,21 +465,27 @@ function App() {
     const question = input.trim();
     if (!question || isSending) return;
 
+    setChatError("");
     let chat = activeChat;
 
     if (!chat) {
-      chat = {
-        id: crypto.randomUUID(),
-        title: question.slice(0, 36),
-        messages: [],
-        sessionId: null,
-      };
+      try {
+        chat = await createConversationOnServer(deriveChatTitle(question));
+      } catch {
+        setChatError("Could not start conversation. Check backend connection.");
+        return;
+      }
 
-      setChats((previous) => [chat!, ...previous]);
+      setChats((previous) => [chat!, ...previous.filter((item) => item.id !== chat!.id)]);
       setActiveChatId(chat.id);
+      writeStoredActiveChatId(chat.id);
     }
 
     const chatId = chat.id;
+    const sessionId = chat.sessionId || chat.id;
+    const priorMessageCount = chat.messages.length;
+    const clientRequestId = crypto.randomUUID();
+    const derivedTitle = deriveChatTitle(question);
 
     const userMessage: Message = {
       id: crypto.randomUUID(),
@@ -254,23 +501,39 @@ function App() {
       loading: true,
     };
 
-    updateChat(chatId, (current) => ({
-      ...current,
-      title: current.messages.length === 0
-        ? question.slice(0, 36)
-        : current.title,
-      messages: [...current.messages, userMessage, assistantMessage],
-    }));
+    setChats((previous) => {
+      const updated = previous.map((current) =>
+        current.id === chatId
+          ? {
+            ...current,
+            title:
+              current.title === "New chat" || current.messages.length === 0
+                ? derivedTitle
+                : current.title,
+            messages: [...current.messages, userMessage, assistantMessage],
+            messagesLoaded: true,
+          }
+          : current
+      );
+      const target = updated.find((item) => item.id === chatId);
+      return target
+        ? [target, ...updated.filter((item) => item.id !== chatId)]
+        : updated;
+    });
 
     setInput("");
     setIsSending(true);
 
     try {
-      const body: { question: string; session_id?: string } = { question };
-
-      if (chat.sessionId) {
-        body.session_id = chat.sessionId;
-      }
+      const body: {
+        question: string;
+        session_id: string;
+        client_request_id: string;
+      } = {
+        question,
+        session_id: sessionId,
+        client_request_id: clientRequestId,
+      };
 
       const response = await fetch(`${API_URL}/ask/stream`, {
         method: "POST",
@@ -290,6 +553,7 @@ function App() {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let receivedDone = false;
 
       const updateAssistant = (callback: (message: Message) => Message) => {
         updateChat(chatId, (current) => ({
@@ -319,7 +583,14 @@ function App() {
 
         if (!dataLines.length) return;
 
-        let data: any;
+        let data: {
+          session_id?: string;
+          content?: string;
+          token?: string;
+          sources?: Source[];
+          message?: string;
+          error?: string;
+        } | Source[];
 
         try {
           data = JSON.parse(dataLines.join("\n"));
@@ -328,14 +599,16 @@ function App() {
         }
 
         if (eventName === "metadata") {
-          if (data.session_id) {
+          if (!Array.isArray(data) && data.session_id) {
             updateChat(chatId, (current) => ({
               ...current,
-              sessionId: data.session_id,
+              sessionId: data.session_id ?? null,
             }));
           }
         } else if (eventName === "token") {
-          const token = data.content ?? data.token ?? "";
+          const token = Array.isArray(data)
+            ? ""
+            : (data.content ?? data.token ?? "");
 
           updateAssistant((message) => ({
             ...message,
@@ -351,14 +624,18 @@ function App() {
             sources,
           }));
         } else if (eventName === "done") {
-          if (data.session_id) {
+          receivedDone = true;
+          if (!Array.isArray(data) && data.session_id) {
             updateChat(chatId, (current) => ({
               ...current,
-              sessionId: data.session_id,
+              sessionId: data.session_id ?? null,
             }));
           }
         } else if (eventName === "error") {
-          throw new Error(data.message || data.error || "Backend error");
+          const errorText = Array.isArray(data)
+            ? "Backend error"
+            : (data.message || data.error || "Backend error");
+          throw new Error(errorText);
         }
       }
 
@@ -379,6 +656,10 @@ function App() {
 
       if (buffer.trim()) {
         handleEvent(buffer);
+      }
+
+      if (!receivedDone) {
+        throw new Error("Stream ended unexpectedly before completion.");
       }
 
       updateAssistant((message) => ({
@@ -403,6 +684,42 @@ function App() {
             : item
         ),
       }));
+
+      // Re-sync with persisted backend state only if the server already saved
+      // the completed answer; otherwise preserve the visible error message.
+      try {
+        const res = await fetch(
+          `${API_URL}/conversations/${encodeURIComponent(chatId)}/messages`
+        );
+        if (res.ok) {
+          const data: { messages?: MessageApiItem[] } = await res.json();
+          const serverMessages = data.messages || [];
+          const hasCompletedReply =
+            serverMessages.length >= priorMessageCount + 2 &&
+            serverMessages[serverMessages.length - 1]?.role === "assistant";
+          if (hasCompletedReply) {
+            setChats((previous) =>
+              previous.map((c) =>
+                c.id === chatId
+                  ? {
+                    ...c,
+                    messages: serverMessages.map((msg) => ({
+                      id: msg.id,
+                      role: msg.role,
+                      content: msg.content,
+                      sources: Array.isArray(msg.sources) ? msg.sources : [],
+                      loading: false,
+                    })),
+                    messagesLoaded: true,
+                  }
+                  : c
+              )
+            );
+          }
+        }
+      } catch {
+        // Keep the inline error visible when backend is unreachable.
+      }
     } finally {
       setIsSending(false);
       checkBackend();
@@ -432,10 +749,21 @@ function App() {
         body: formData,
       });
 
-      const result = await response.json();
+      const rawBody = await response.text();
+      let result: { detail?: string; message?: string } = {};
+
+      if (rawBody) {
+        try {
+          result = JSON.parse(rawBody);
+        } catch {
+          result = { message: rawBody };
+        }
+      }
 
       if (!response.ok) {
-        throw new Error(result.detail || result.message || "Upload failed.");
+        throw new Error(
+          result.detail || result.message || `Upload failed (${response.status}).`
+        );
       }
 
       setUploadMessage(
@@ -464,7 +792,13 @@ function App() {
   }
 
   function getSourceName(source: Source) {
-    return source.filename || source.file_name || source.name || "Document";
+    return (
+      source.source ||
+      source.filename ||
+      source.file_name ||
+      source.name ||
+      "Document"
+    );
   }
 
   function getSourcePage(source: Source) {
@@ -511,11 +845,23 @@ function App() {
             <div className="sidebar-section-label history-label">Recent</div>
 
             <div className="chat-history">
-              {chats.length === 0 && (
+              {chatError && (
+                <p className="sidebar-empty">
+                  {chatError}
+                </p>
+              )}
+
+              {isLoadingChats ? (
+                <div className="sidebar-skeleton" aria-hidden="true">
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row short" />
+                  <div className="skeleton-row medium" />
+                </div>
+              ) : chats.length === 0 ? (
                 <p className="sidebar-empty">
                   Your conversations will appear here.
                 </p>
-              )}
+              ) : null}
 
               {chats.map((chat) => (
                 <div
@@ -527,10 +873,7 @@ function App() {
                 >
                   <button
                     className="history-button"
-                    onClick={() => {
-                      setActiveChatId(chat.id);
-                      setShowDocuments(false);
-                    }}
+                    onClick={() => selectChat(chat.id)}
                   >
                     <MessageSquare size={16} />
                     <span>{chat.title}</span>
@@ -662,13 +1005,17 @@ function App() {
                     doc.name ||
                     `Document ${index + 1}`;
 
+                  const pageCount =
+                    doc.pages_indexed ??
+                    (Array.isArray(doc.pages) ? doc.pages.length : doc.pages);
+
                   return (
                     <div className="document-row" key={`${name}-${index}`}>
                       <div className="pdf-icon"><FileText size={19} /></div>
                       <div className="document-info">
                         <strong>{name}</strong>
                         <span>
-                          {doc.pages ? `${doc.pages} pages` : "PDF document"}
+                          {pageCount ? `${pageCount} pages` : "PDF document"}
                           {doc.chunks ? ` · ${doc.chunks} chunks` : ""}
                         </span>
                       </div>
@@ -681,10 +1028,29 @@ function App() {
           </section>
         ) : (
           <section
-            className={`chat-view ${activeChat?.messages.length ? "has-messages" : "empty-chat"
+            className={`chat-view ${showChatSkeleton || activeChat?.messages.length ? "has-messages" : "empty-chat"
               }`}
           >
-            {!activeChat || activeChat.messages.length === 0 ? (
+            {showChatSkeleton ? (
+              <div className="messages-container chat-skeleton" aria-busy="true" aria-label="Loading conversation">
+                <div className="message">
+                  <div className="skeleton-avatar" />
+                  <div className="message-body">
+                    <div className="skeleton-line name" />
+                    <div className="skeleton-line medium" />
+                  </div>
+                </div>
+                <div className="message">
+                  <div className="skeleton-avatar" />
+                  <div className="message-body">
+                    <div className="skeleton-line name" />
+                    <div className="skeleton-line full" />
+                    <div className="skeleton-line full" />
+                    <div className="skeleton-line short" />
+                  </div>
+                </div>
+              </div>
+            ) : !activeChat || activeChat.messages.length === 0 ? (
               <div className="welcome-screen">
                 <div className="welcome-mark"><Sparkles size={27} /></div>
                 <h1>How can I help you today?</h1>

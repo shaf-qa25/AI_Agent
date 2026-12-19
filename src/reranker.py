@@ -1,6 +1,7 @@
 
 import os
-import re
+
+from embeddings import extract_tokens
 
 
 class CrossEncoderReranker:
@@ -33,11 +34,11 @@ class CrossEncoderReranker:
     def _lexical_score(self, query, document):
 
         query_tokens = set(
-            re.findall(r"\b\w+\b", query.lower())
+            extract_tokens(query, remove_stopwords=True)
         )
 
         document_tokens = set(
-            re.findall(r"\b\w+\b", document.lower())
+            extract_tokens(document, remove_stopwords=True)
         )
 
         if not query_tokens or not document_tokens:
