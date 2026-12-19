@@ -83,11 +83,23 @@ class AgentToolCaller:
         self._session_locks = {}
         self._session_locks_guard = threading.Lock()
 
-        self.hallucination_guard = HallucinationGuard(
-            min_rerank_score=-5.0,
-            max_cosine_distance=0.80,
-            min_relevant_chunks=1
+        is_lightweight = (
+            getattr(self.retriever.reranker, "lightweight", False)
+            or getattr(self.retriever, "lightweight", False)
         )
+
+        if is_lightweight:
+            self.hallucination_guard = HallucinationGuard(
+                min_rerank_score=0.25,
+                max_cosine_distance=None,
+                min_relevant_chunks=1
+            )
+        else:
+            self.hallucination_guard = HallucinationGuard(
+                min_rerank_score=-5.0,
+                max_cosine_distance=0.80,
+                min_relevant_chunks=1
+            )
 
         self.answer_verifier = AnswerVerifier(
             model=self.model

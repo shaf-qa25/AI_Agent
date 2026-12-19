@@ -2,6 +2,8 @@
 import os
 import re
 
+from embeddings import extract_tokens
+
 
 class ContextCompressor:
 
@@ -92,11 +94,11 @@ class ContextCompressor:
     def _lexical_score(self, query, sentence):
 
         query_tokens = set(
-            re.findall(r"\b\w+\b", query.lower())
+            extract_tokens(query, remove_stopwords=True)
         )
 
         sentence_tokens = set(
-            re.findall(r"\b\w+\b", sentence.lower())
+            extract_tokens(sentence, remove_stopwords=True)
         )
 
         if not query_tokens or not sentence_tokens:

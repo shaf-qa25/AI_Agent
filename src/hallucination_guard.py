@@ -43,9 +43,10 @@ class HallucinationGuard:
                 continue
 
             # Reject results outside the semantic distance limit
-            # when cosine distance is available.
+            # when cosine distance and threshold are available.
             if (
-                cosine_distance is not None
+                self.max_cosine_distance is not None
+                and cosine_distance is not None
                 and cosine_distance > self.max_cosine_distance
             ):
                 continue
