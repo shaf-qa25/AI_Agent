@@ -4,10 +4,13 @@ import logging
 import os
 import secrets
 import shutil
+import threading
 import uuid
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from fastapi import (
     FastAPI,
@@ -49,6 +52,7 @@ agent = None
 retriever = None
 compressor = None
 company_tools = None
+_upload_lock = threading.Lock()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -68,6 +72,8 @@ async def lifespan(app: FastAPI):
     global retriever
     global compressor
     global company_tools
+
+    load_dotenv()
 
     logger.info("Initializing Company Knowledge API...")
 
@@ -110,6 +116,9 @@ async def lifespan(app: FastAPI):
         raise
 
     finally:
+
+        if retriever is not None and retriever.vector_store is not None:
+            retriever.vector_store.close()
 
         agent = None
         retriever = None
@@ -229,13 +238,22 @@ def health_check():
             "agent_ready": False
         }
 
+    try:
+        total_chunks = retriever.vector_store.get_collection_count()
+        db_ok = True
+    except Exception:
+        logger.exception("Health check database query failed.")
+        total_chunks = None
+        db_ok = False
+
     return {
-        "status": "healthy",
+        "status": "healthy" if db_ok else "degraded",
         "agent_ready": True,
-        "total_chunks": (
-            retriever.vector_store.get_collection_count()
-        ),
-        "indexed_chunks": len(retriever.documents)
+        "db_ok": db_ok,
+        "total_chunks": total_chunks,
+        "indexed_chunks": len(retriever.documents),
+        "lightweight_mode": retriever.lightweight,
+        "embedding_model": retriever.embedding_generator.model_id
     }
 
 
@@ -450,174 +468,178 @@ def upload_document(
             detail="Only PDF files are allowed."
         )
 
-    existing_sources = {
-        metadata.get("source")
-        for metadata in retriever.metadatas
-    }
+    with _upload_lock:
 
-    if filename in existing_sources:
+        existing_sources = {
+            metadata.get("source")
+            for metadata in retriever.metadatas
+        }
 
-        raise HTTPException(
-            status_code=409,
-            detail="A document with this filename is already indexed."
-        )
-
-    UPLOAD_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    temp_name = f"{uuid.uuid4().hex}_{filename}"
-
-    file_path = UPLOAD_DIR / temp_name
-    ingestion_path = UPLOAD_DIR / filename
-
-    try:
-
-        total_size = 0
-
-        with file_path.open("wb") as buffer:
-
-            while True:
-
-                chunk = file.file.read(
-                    1024 * 1024
-                )
-
-                if not chunk:
-                    break
-
-                total_size += len(chunk)
-
-                if total_size > MAX_FILE_SIZE:
-
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Maximum PDF size is 20 MB."
-                    )
-
-                buffer.write(chunk)
-
-        if total_size == 0:
-
-            raise HTTPException(
-                status_code=400,
-                detail="Uploaded file is empty."
-            )
-
-        pages = DocumentLoader().load_pdf(
-            file_path
-        )
-
-        if not pages:
-
-            raise HTTPException(
-                status_code=422,
-                detail="No extractable text found in PDF."
-            )
-
-        if ingestion_path.exists():
+        if filename in existing_sources:
 
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "A file with this filename "
-                    "already exists in upload storage."
-                )
+                detail="A document with this filename is already indexed."
             )
 
-        shutil.copy2(
-            file_path,
-            ingestion_path
+        UPLOAD_DIR.mkdir(
+            parents=True,
+            exist_ok=True
         )
 
-        previous_count = (
-            retriever.vector_store.get_collection_count()
-        )
+        temp_name = f"{uuid.uuid4().hex}_{filename}"
+
+        file_path = UPLOAD_DIR / temp_name
+        ingestion_path = UPLOAD_DIR / filename
 
         try:
 
-            ingest_pdf(
-                str(ingestion_path)
+            total_size = 0
+
+            with file_path.open("wb") as buffer:
+
+                while True:
+
+                    chunk = file.file.read(
+                        1024 * 1024
+                    )
+
+                    if not chunk:
+                        break
+
+                    total_size += len(chunk)
+
+                    if total_size > MAX_FILE_SIZE:
+
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Maximum PDF size is 20 MB."
+                        )
+
+                    buffer.write(chunk)
+
+            if total_size == 0:
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uploaded file is empty."
+                )
+
+            pages = DocumentLoader().load_pdf(
+                file_path
             )
 
-        except Exception:
+            if not pages:
 
-            ingestion_path.unlink(
-                missing_ok=True
+                raise HTTPException(
+                    status_code=422,
+                    detail="No extractable text found in PDF."
+                )
+
+            if ingestion_path.exists():
+
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "A file with this filename "
+                        "already exists in upload storage."
+                    )
+                )
+
+            shutil.copy2(
+                file_path,
+                ingestion_path
             )
+
+            previous_count = (
+                retriever.vector_store.get_collection_count()
+            )
+
+            try:
+
+                ingest_pdf(
+                    str(ingestion_path),
+                    embedding_generator=retriever.embedding_generator,
+                    vector_store=retriever.vector_store
+                )
+
+            except Exception:
+
+                ingestion_path.unlink(
+                    missing_ok=True
+                )
+
+                raise
+
+            new_count = (
+                retriever.vector_store.get_collection_count()
+            )
+
+            added_chunks = new_count - previous_count
+
+            if added_chunks <= 0:
+
+                ingestion_path.unlink(
+                    missing_ok=True
+                )
+
+                raise HTTPException(
+                    status_code=422,
+                    detail="No chunks were added to the vector database."
+                )
+
+            retriever.refresh_index()
+
+            compressor = ContextCompressor(
+                cross_encoder_model=retriever.reranker.model
+            )
+
+            company_tools = CompanyKnowledgeTools(
+                retriever=retriever,
+                compressor=compressor
+            )
+
+            agent.retriever = retriever
+            agent.compressor = compressor
+            agent.company_tools = company_tools
+
+            logger.info(
+                "PDF indexed successfully | filename=%s | chunks=%s",
+                filename,
+                added_chunks
+            )
+
+            return {
+                "status": "success",
+                "filename": filename,
+                "pages_extracted": len(pages),
+                "chunks_added": added_chunks,
+                "message": "PDF uploaded and indexed successfully."
+            }
+
+        except HTTPException:
 
             raise
 
-        new_count = (
-            retriever.vector_store.get_collection_count()
-        )
+        except Exception:
 
-        added_chunks = new_count - previous_count
-
-        if added_chunks <= 0:
-
-            ingestion_path.unlink(
-                missing_ok=True
+            logger.exception(
+                "PDF ingestion failed | filename=%s",
+                filename
             )
 
             raise HTTPException(
-                status_code=422,
-                detail="No chunks were added to the vector database."
+                status_code=500,
+                detail="PDF ingestion failed due to an internal error."
             )
 
-        retriever.refresh_index()
+        finally:
 
-        compressor = ContextCompressor(
-            cross_encoder_model=retriever.reranker.model
-        )
+            file.file.close()
 
-        company_tools = CompanyKnowledgeTools(
-            retriever=retriever,
-            compressor=compressor
-        )
-
-        agent.retriever = retriever
-        agent.compressor = compressor
-        agent.company_tools = company_tools
-
-        logger.info(
-            "PDF indexed successfully | filename=%s | chunks=%s",
-            filename,
-            added_chunks
-        )
-
-        return {
-            "status": "success",
-            "filename": filename,
-            "pages_extracted": len(pages),
-            "chunks_added": added_chunks,
-            "message": "PDF uploaded and indexed successfully."
-        }
-
-    except HTTPException:
-
-        raise
-
-    except Exception:
-
-        logger.exception(
-            "PDF ingestion failed | filename=%s",
-            filename
-        )
-
-        raise HTTPException(
-            status_code=500,
-            detail="PDF ingestion failed due to an internal error."
-        )
-
-    finally:
-
-        file.file.close()
-
-        file_path.unlink(
-            missing_ok=True
-        )
+            file_path.unlink(
+                missing_ok=True
+            )
 
 
 # ==================================================

@@ -11,6 +11,7 @@ import "./App.css";
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 type Source = {
+  source?: string;
   filename?: string;
   file_name?: string;
   name?: string;
@@ -40,7 +41,8 @@ type DocumentItem = {
   filename?: string;
   file_name?: string;
   name?: string;
-  pages?: number;
+  pages_indexed?: number;
+  pages?: number | number[];
   chunks?: number;
 };
 
@@ -464,7 +466,13 @@ function App() {
   }
 
   function getSourceName(source: Source) {
-    return source.filename || source.file_name || source.name || "Document";
+    return (
+      source.source ||
+      source.filename ||
+      source.file_name ||
+      source.name ||
+      "Document"
+    );
   }
 
   function getSourcePage(source: Source) {
@@ -662,13 +670,17 @@ function App() {
                     doc.name ||
                     `Document ${index + 1}`;
 
+                  const pageCount =
+                    doc.pages_indexed ??
+                    (Array.isArray(doc.pages) ? doc.pages.length : doc.pages);
+
                   return (
                     <div className="document-row" key={`${name}-${index}`}>
                       <div className="pdf-icon"><FileText size={19} /></div>
                       <div className="document-info">
                         <strong>{name}</strong>
                         <span>
-                          {doc.pages ? `${doc.pages} pages` : "PDF document"}
+                          {pageCount ? `${pageCount} pages` : "PDF document"}
                           {doc.chunks ? ` · ${doc.chunks} chunks` : ""}
                         </span>
                       </div>
