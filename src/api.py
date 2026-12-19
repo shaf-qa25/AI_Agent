@@ -9,6 +9,7 @@ import uuid
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -31,6 +32,7 @@ from agent_tools import CompanyKnowledgeTools
 from agent import AgentToolCaller
 from ingest import ingest_pdf
 from document_loader import DocumentLoader
+from chat_store import ChatStore
 
 
 # ==================================================
@@ -53,6 +55,7 @@ agent = None
 retriever = None
 compressor = None
 company_tools = None
+chat_store = None
 _upload_lock = threading.Lock()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -73,6 +76,7 @@ async def lifespan(app: FastAPI):
     global retriever
     global compressor
     global company_tools
+    global chat_store
 
     load_dotenv()
 
@@ -87,6 +91,10 @@ async def lifespan(app: FastAPI):
 
         retriever = HybridRetriever(
             source=None
+        )
+
+        chat_store = ChatStore(
+            vector_store=retriever.vector_store
         )
 
         compressor = ContextCompressor(
@@ -125,6 +133,7 @@ async def lifespan(app: FastAPI):
         retriever = None
         compressor = None
         company_tools = None
+        chat_store = None
 
         logger.info("Company Knowledge API stopped.")
 
@@ -181,6 +190,126 @@ class QuestionRequest(BaseModel):
         min_length=1,
         max_length=128
     )
+
+    client_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128
+    )
+
+
+class CreateConversationRequest(BaseModel):
+
+    title: str | None = Field(
+        default="New chat",
+        max_length=200
+    )
+
+    id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128
+    )
+
+
+class SaveMessageRequest(BaseModel):
+
+    role: Literal["user", "assistant"]
+
+    content: str = Field(
+        min_length=1,
+        max_length=20000
+    )
+
+    sources: list[dict] = Field(
+        default_factory=list
+    )
+
+    status: Literal["complete", "error"] = "complete"
+
+    client_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128
+    )
+
+
+def _hydrate_session_history(session_id: str):
+    if chat_store is None or agent is None:
+        return
+    if session_id in agent.conversation_histories:
+        return
+    try:
+        prior = chat_store.get_agent_history(session_id, limit=10)
+        if prior:
+            agent.conversation_histories[session_id] = prior
+    except Exception:
+        logger.warning(
+            "Failed to hydrate conversation history | session_id=%s",
+            session_id
+        )
+
+
+def _persist_turn_start(
+    session_id: str,
+    question: str,
+    client_request_id: str | None = None
+):
+    if chat_store is None:
+        return
+    # Hydrate BEFORE saving the current user message so the current
+    # question is not duplicated in agent conversation history.
+    _hydrate_session_history(session_id)
+    try:
+        chat_store.ensure_conversation(
+            conversation_id=session_id,
+            initial_title=question
+        )
+        chat_store.save_message(
+            conversation_id=session_id,
+            role="user",
+            content=question,
+            status="complete",
+            client_request_id=client_request_id,
+            auto_create=True
+        )
+    except Exception:
+        logger.warning(
+            "Failed to persist user message | session_id=%s",
+            session_id,
+            exc_info=True
+        )
+
+
+def _persist_assistant_message(
+    session_id: str,
+    answer: str,
+    sources: list[dict],
+    client_request_id: str | None = None
+):
+    if chat_store is None or not answer or not answer.strip():
+        return
+    try:
+        saved = chat_store.save_message(
+            conversation_id=session_id,
+            role="assistant",
+            content=answer,
+            sources=sources,
+            status="complete",
+            client_request_id=client_request_id,
+            auto_create=False
+        )
+        if saved is None:
+            logger.info(
+                "Skipped saving assistant message (conversation deleted) | session_id=%s",
+                session_id
+            )
+    except Exception:
+        logger.warning(
+            "Failed to persist assistant message | session_id=%s",
+            session_id,
+            exc_info=True
+        )
 
 
 # ==================================================
@@ -285,6 +414,7 @@ def ask_question(request: QuestionRequest):
         )
 
     session_id = get_session_id(request)
+    client_request_id = request.client_request_id
 
     try:
 
@@ -293,9 +423,22 @@ def ask_question(request: QuestionRequest):
             session_id
         )
 
+        _persist_turn_start(
+            session_id=session_id,
+            question=question,
+            client_request_id=client_request_id
+        )
+
         result = agent.run_with_metadata(
             question=question,
             session_id=session_id
+        )
+
+        _persist_assistant_message(
+            session_id=session_id,
+            answer=result["answer"],
+            sources=result["sources"],
+            client_request_id=client_request_id
         )
 
         logger.info(
@@ -390,10 +533,17 @@ def ask_question_stream(request: QuestionRequest):
         )
 
     session_id = get_session_id(request)
+    client_request_id = request.client_request_id
 
     logger.info(
         "Starting streaming request | session_id=%s",
         session_id
+    )
+
+    _persist_turn_start(
+        session_id=session_id,
+        question=question,
+        client_request_id=client_request_id
     )
 
     def event_generator():
@@ -415,6 +565,15 @@ def ask_question_stream(request: QuestionRequest):
 
             answer = result["answer"]
             sources = result["sources"]
+
+            # Persist the complete verified answer BEFORE streaming tokens
+            # so an interrupted client connection never leaves a partial row.
+            _persist_assistant_message(
+                session_id=session_id,
+                answer=answer,
+                sources=sources,
+                client_request_id=client_request_id
+            )
 
             for chunk in split_into_chunks(answer):
 
@@ -781,6 +940,272 @@ def list_documents():
         "total_documents": len(documents),
         "documents": documents
     }
+
+
+# ==================================================
+# PERSISTENT CONVERSATION ENDPOINTS
+# ==================================================
+
+@app.post("/conversations")
+def create_conversation(request: CreateConversationRequest | None = None):
+
+    if chat_store is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation store is not initialized."
+        )
+
+    title = request.title if request else "New chat"
+    conversation_id = request.id if request else None
+
+    try:
+
+        conversation = chat_store.create_conversation(
+            title=title or "New chat",
+            conversation_id=conversation_id
+        )
+
+        return conversation
+
+    except ValueError as error:
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(error)
+        )
+
+    except Exception:
+
+        logger.exception("Failed to create conversation.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to create conversation."
+        )
+
+
+@app.get("/conversations")
+def list_conversations():
+
+    if chat_store is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation store is not initialized."
+        )
+
+    try:
+
+        conversations = chat_store.list_conversations()
+
+        return {
+            "total_conversations": len(conversations),
+            "conversations": conversations
+        }
+
+    except Exception:
+
+        logger.exception("Failed to list conversations.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to load conversations."
+        )
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: str):
+
+    if chat_store is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation store is not initialized."
+        )
+
+    try:
+
+        conversation = chat_store.get_conversation(conversation_id)
+
+        if conversation is None:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
+        messages = chat_store.get_messages(conversation_id) or []
+
+        return {
+            **conversation,
+            "messages": messages
+        }
+
+    except HTTPException:
+
+        raise
+
+    except Exception:
+
+        logger.exception(
+            "Failed to load conversation | conversation_id=%s",
+            conversation_id
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to load conversation."
+        )
+
+
+@app.get("/conversations/{conversation_id}/messages")
+def get_conversation_messages(conversation_id: str):
+
+    if chat_store is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation store is not initialized."
+        )
+
+    try:
+
+        messages = chat_store.get_messages(conversation_id)
+
+        if messages is None:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
+        return {
+            "conversation_id": conversation_id,
+            "total_messages": len(messages),
+            "messages": messages
+        }
+
+    except HTTPException:
+
+        raise
+
+    except Exception:
+
+        logger.exception(
+            "Failed to load messages | conversation_id=%s",
+            conversation_id
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to load conversation messages."
+        )
+
+
+@app.post("/conversations/{conversation_id}/messages")
+def save_conversation_message(
+    conversation_id: str,
+    request: SaveMessageRequest
+):
+
+    if chat_store is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation store is not initialized."
+        )
+
+    try:
+
+        message = chat_store.save_message(
+            conversation_id=conversation_id,
+            role=request.role,
+            content=request.content,
+            sources=request.sources,
+            status=request.status,
+            client_request_id=request.client_request_id,
+            auto_create=False
+        )
+
+        if message is None:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
+        return message
+
+    except HTTPException:
+
+        raise
+
+    except ValueError as error:
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(error)
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Failed to save message | conversation_id=%s",
+            conversation_id
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save message."
+        )
+
+
+@app.delete("/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str):
+
+    if chat_store is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation store is not initialized."
+        )
+
+    try:
+
+        deleted = chat_store.delete_conversation(conversation_id)
+
+        if not deleted:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
+        if agent is not None:
+            agent.conversation_histories.pop(conversation_id, None)
+            agent.last_sources_by_session.pop(conversation_id, None)
+
+        return {
+            "status": "deleted",
+            "id": conversation_id
+        }
+
+    except HTTPException:
+
+        raise
+
+    except Exception:
+
+        logger.exception(
+            "Failed to delete conversation | conversation_id=%s",
+            conversation_id
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to delete conversation."
+        )
 
 
 # ==================================================

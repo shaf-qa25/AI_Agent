@@ -9,6 +9,7 @@ import {
 import "./App.css";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const ACTIVE_CHAT_STORAGE_KEY = "aicompany_active_chat_id";
 
 type Source = {
   source?: string;
@@ -35,7 +36,53 @@ type Chat = {
   title: string;
   messages: Message[];
   sessionId: string | null;
+  messagesLoaded?: boolean;
 };
+
+type ConversationApiItem = {
+  id: string;
+  session_id?: string;
+  title: string;
+  created_at?: string;
+  updated_at?: string;
+  message_count?: number;
+};
+
+type MessageApiItem = {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant";
+  content: string;
+  sources?: Source[];
+  status?: string;
+  created_at?: string;
+};
+
+function readStoredActiveChatId(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredActiveChatId(chatId: string | null) {
+  try {
+    if (chatId) {
+      window.localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, chatId);
+    } else {
+      window.localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted browsing contexts.
+  }
+}
+
+function deriveChatTitle(text: string): string {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  if (!cleaned) return "New chat";
+  return cleaned.length <= 60 ? cleaned : `${cleaned.slice(0, 60).trimEnd()}...`;
+}
 
 type DocumentItem = {
   filename?: string;
@@ -155,6 +202,8 @@ function App() {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [uploadMessage, setUploadMessage] = useState("");
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
+  const [isLoadingChats, setIsLoadingChats] = useState(true);
+  const [chatError, setChatError] = useState("");
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -169,7 +218,86 @@ function App() {
   useEffect(() => {
     checkBackend();
     loadDocuments();
+    loadConversations();
   }, []);
+
+  async function loadConversationMessages(chatId: string): Promise<Message[] | null> {
+    try {
+      const response = await fetch(`${API_URL}/conversations/${encodeURIComponent(chatId)}/messages`);
+      if (!response.ok) return null;
+
+      const data: { messages?: MessageApiItem[] } = await response.json();
+      const loadedMessages: Message[] = (data.messages || []).map((msg) => ({
+        id: msg.id,
+        role: msg.role,
+        content: msg.content,
+        sources: Array.isArray(msg.sources) ? msg.sources : [],
+        loading: false,
+      }));
+
+      setChats((previous) =>
+        previous.map((chat) =>
+          chat.id === chatId
+            ? {
+              ...chat,
+              messages: loadedMessages,
+              messagesLoaded: true,
+            }
+            : chat
+        )
+      );
+      return loadedMessages;
+    } catch {
+      setChatError("Failed to load conversation messages.");
+      return null;
+    }
+  }
+
+  async function loadConversations() {
+    setIsLoadingChats(true);
+    setChatError("");
+
+    try {
+      const response = await fetch(`${API_URL}/conversations`);
+      if (!response.ok) {
+        setChatError("Unable to load saved conversations.");
+        return;
+      }
+
+      const data: { conversations?: ConversationApiItem[] } = await response.json();
+      const items = data.conversations || [];
+
+      const loadedChats: Chat[] = items.map((item) => ({
+        id: item.id,
+        title: item.title || "New chat",
+        messages: [],
+        sessionId: item.session_id || item.id,
+        messagesLoaded: false,
+      }));
+
+      setChats(loadedChats);
+
+      if (loadedChats.length === 0) {
+        setActiveChatId(null);
+        writeStoredActiveChatId(null);
+        return;
+      }
+
+      const storedId = readStoredActiveChatId();
+      const nextActive =
+        (storedId && loadedChats.some((chat) => chat.id === storedId)
+          ? storedId
+          : loadedChats[0].id);
+
+      setActiveChatId(nextActive);
+      writeStoredActiveChatId(nextActive);
+      await loadConversationMessages(nextActive);
+    } catch {
+      setChatError("Unable to reach server to load conversations.");
+    } finally {
+      setIsLoadingChats(false);
+    }
+  }
 
   async function checkBackend() {
     try {
@@ -200,19 +328,53 @@ function App() {
     }
   }
 
-  function createNewChat() {
-    const chat: Chat = {
-      id: crypto.randomUUID(),
-      title: "New chat",
-      messages: [],
-      sessionId: null,
-    };
+  async function createConversationOnServer(title = "New chat"): Promise<Chat> {
+    const response = await fetch(`${API_URL}/conversations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
 
-    setChats((previous) => [chat, ...previous]);
-    setActiveChatId(chat.id);
+    if (!response.ok) {
+      throw new Error(`Failed to create conversation (${response.status})`);
+    }
+
+    const created: ConversationApiItem = await response.json();
+    return {
+      id: created.id,
+      title: created.title || title,
+      messages: [],
+      sessionId: created.session_id || created.id,
+      messagesLoaded: true,
+    };
+  }
+
+  async function createNewChat() {
+    setChatError("");
+
+    try {
+      const chat = await createConversationOnServer("New chat");
+      setChats((previous) => [chat, ...previous.filter((item) => item.id !== chat.id)]);
+      setActiveChatId(chat.id);
+      writeStoredActiveChatId(chat.id);
+      setShowDocuments(false);
+      setInput("");
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    } catch {
+      setChatError("Could not create a new chat. Check backend connection.");
+    }
+  }
+
+  async function selectChat(chatId: string) {
+    setActiveChatId(chatId);
+    writeStoredActiveChatId(chatId);
     setShowDocuments(false);
-    setInput("");
-    setTimeout(() => textareaRef.current?.focus(), 50);
+    setChatError("");
+
+    const existing = chats.find((chat) => chat.id === chatId);
+    if (!existing?.messagesLoaded) {
+      await loadConversationMessages(chatId);
+    }
   }
 
   function updateChat(chatId: string, updater: (chat: Chat) => Chat) {
@@ -221,12 +383,32 @@ function App() {
     );
   }
 
-  function deleteChat(chatId: string) {
-    const remaining = chats.filter((chat) => chat.id !== chatId);
-    setChats(remaining);
+  async function deleteChat(chatId: string) {
+    setChatError("");
 
-    if (activeChatId === chatId) {
-      setActiveChatId(remaining[0]?.id || null);
+    try {
+      const response = await fetch(
+        `${API_URL}/conversations/${encodeURIComponent(chatId)}`,
+        { method: "DELETE" }
+      );
+
+      if (!response.ok && response.status !== 404) {
+        throw new Error(`Delete failed (${response.status})`);
+      }
+
+      const remaining = chats.filter((chat) => chat.id !== chatId);
+      setChats(remaining);
+
+      if (activeChatId === chatId) {
+        const nextId = remaining[0]?.id || null;
+        setActiveChatId(nextId);
+        writeStoredActiveChatId(nextId);
+        if (nextId && !remaining[0]?.messagesLoaded) {
+          await loadConversationMessages(nextId);
+        }
+      }
+    } catch {
+      setChatError("Could not delete conversation. Please try again.");
     }
   }
 
@@ -234,21 +416,27 @@ function App() {
     const question = input.trim();
     if (!question || isSending) return;
 
+    setChatError("");
     let chat = activeChat;
 
     if (!chat) {
-      chat = {
-        id: crypto.randomUUID(),
-        title: question.slice(0, 36),
-        messages: [],
-        sessionId: null,
-      };
+      try {
+        chat = await createConversationOnServer(deriveChatTitle(question));
+      } catch {
+        setChatError("Could not start conversation. Check backend connection.");
+        return;
+      }
 
-      setChats((previous) => [chat!, ...previous]);
+      setChats((previous) => [chat!, ...previous.filter((item) => item.id !== chat!.id)]);
       setActiveChatId(chat.id);
+      writeStoredActiveChatId(chat.id);
     }
 
     const chatId = chat.id;
+    const sessionId = chat.sessionId || chat.id;
+    const priorMessageCount = chat.messages.length;
+    const clientRequestId = crypto.randomUUID();
+    const derivedTitle = deriveChatTitle(question);
 
     const userMessage: Message = {
       id: crypto.randomUUID(),
@@ -264,23 +452,39 @@ function App() {
       loading: true,
     };
 
-    updateChat(chatId, (current) => ({
-      ...current,
-      title: current.messages.length === 0
-        ? question.slice(0, 36)
-        : current.title,
-      messages: [...current.messages, userMessage, assistantMessage],
-    }));
+    setChats((previous) => {
+      const updated = previous.map((current) =>
+        current.id === chatId
+          ? {
+            ...current,
+            title:
+              current.title === "New chat" || current.messages.length === 0
+                ? derivedTitle
+                : current.title,
+            messages: [...current.messages, userMessage, assistantMessage],
+            messagesLoaded: true,
+          }
+          : current
+      );
+      const target = updated.find((item) => item.id === chatId);
+      return target
+        ? [target, ...updated.filter((item) => item.id !== chatId)]
+        : updated;
+    });
 
     setInput("");
     setIsSending(true);
 
     try {
-      const body: { question: string; session_id?: string } = { question };
-
-      if (chat.sessionId) {
-        body.session_id = chat.sessionId;
-      }
+      const body: {
+        question: string;
+        session_id: string;
+        client_request_id: string;
+      } = {
+        question,
+        session_id: sessionId,
+        client_request_id: clientRequestId,
+      };
 
       const response = await fetch(`${API_URL}/ask/stream`, {
         method: "POST",
@@ -300,6 +504,7 @@ function App() {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let receivedDone = false;
 
       const updateAssistant = (callback: (message: Message) => Message) => {
         updateChat(chatId, (current) => ({
@@ -370,6 +575,7 @@ function App() {
             sources,
           }));
         } else if (eventName === "done") {
+          receivedDone = true;
           if (!Array.isArray(data) && data.session_id) {
             updateChat(chatId, (current) => ({
               ...current,
@@ -403,6 +609,10 @@ function App() {
         handleEvent(buffer);
       }
 
+      if (!receivedDone) {
+        throw new Error("Stream ended unexpectedly before completion.");
+      }
+
       updateAssistant((message) => ({
         ...message,
         loading: false,
@@ -425,6 +635,42 @@ function App() {
             : item
         ),
       }));
+
+      // Re-sync with persisted backend state only if the server already saved
+      // the completed answer; otherwise preserve the visible error message.
+      try {
+        const res = await fetch(
+          `${API_URL}/conversations/${encodeURIComponent(chatId)}/messages`
+        );
+        if (res.ok) {
+          const data: { messages?: MessageApiItem[] } = await res.json();
+          const serverMessages = data.messages || [];
+          const hasCompletedReply =
+            serverMessages.length >= priorMessageCount + 2 &&
+            serverMessages[serverMessages.length - 1]?.role === "assistant";
+          if (hasCompletedReply) {
+            setChats((previous) =>
+              previous.map((c) =>
+                c.id === chatId
+                  ? {
+                    ...c,
+                    messages: serverMessages.map((msg) => ({
+                      id: msg.id,
+                      role: msg.role,
+                      content: msg.content,
+                      sources: Array.isArray(msg.sources) ? msg.sources : [],
+                      loading: false,
+                    })),
+                    messagesLoaded: true,
+                  }
+                  : c
+              )
+            );
+          }
+        }
+      } catch {
+        // Keep the inline error visible when backend is unreachable.
+      }
     } finally {
       setIsSending(false);
       checkBackend();
@@ -550,11 +796,21 @@ function App() {
             <div className="sidebar-section-label history-label">Recent</div>
 
             <div className="chat-history">
-              {chats.length === 0 && (
+              {chatError && (
+                <p className="sidebar-empty">
+                  {chatError}
+                </p>
+              )}
+
+              {isLoadingChats ? (
+                <p className="sidebar-empty">
+                  Loading conversations...
+                </p>
+              ) : chats.length === 0 ? (
                 <p className="sidebar-empty">
                   Your conversations will appear here.
                 </p>
-              )}
+              ) : null}
 
               {chats.map((chat) => (
                 <div
@@ -566,10 +822,7 @@ function App() {
                 >
                   <button
                     className="history-button"
-                    onClick={() => {
-                      setActiveChatId(chat.id);
-                      setShowDocuments(false);
-                    }}
+                    onClick={() => selectChat(chat.id)}
                   >
                     <MessageSquare size={16} />
                     <span>{chat.title}</span>
