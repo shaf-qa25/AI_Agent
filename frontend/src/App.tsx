@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Plus, MessageSquare, PanelLeftClose, PanelLeftOpen,
   Send, Paperclip, FileText, ChevronDown, ChevronRight,
@@ -203,57 +203,78 @@ function App() {
   const [uploadMessage, setUploadMessage] = useState("");
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const [isLoadingChats, setIsLoadingChats] = useState(true);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [chatError, setChatError] = useState("");
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const didInitRef = useRef(false);
+  const shouldInstantScrollRef = useRef(true);
 
   const activeChat = chats.find((chat) => chat.id === activeChatId);
+  const showChatSkeleton =
+    isLoadingChats ||
+    isLoadingMessages ||
+    Boolean(activeChat && activeChat.messagesLoaded === false);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeChat?.messages]);
+    if (showChatSkeleton || showDocuments) return;
+    if (!activeChat?.messages.length) return;
+    const behavior: ScrollBehavior = shouldInstantScrollRef.current
+      ? "auto"
+      : "smooth";
+    shouldInstantScrollRef.current = false;
+    bottomRef.current?.scrollIntoView({ behavior });
+  }, [activeChat?.id, activeChat?.messages, showChatSkeleton, showDocuments]);
 
-  useEffect(() => {
-    checkBackend();
-    loadDocuments();
-    loadConversations();
-  }, []);
-
-  async function loadConversationMessages(chatId: string): Promise<Message[] | null> {
-    try {
-      const response = await fetch(`${API_URL}/conversations/${encodeURIComponent(chatId)}/messages`);
+  const fetchMessagesForChat = useCallback(
+    async (chatId: string): Promise<Message[] | null> => {
+      const response = await fetch(
+        `${API_URL}/conversations/${encodeURIComponent(chatId)}/messages`
+      );
       if (!response.ok) return null;
 
       const data: { messages?: MessageApiItem[] } = await response.json();
-      const loadedMessages: Message[] = (data.messages || []).map((msg) => ({
+      return (data.messages || []).map((msg) => ({
         id: msg.id,
         role: msg.role,
         content: msg.content,
         sources: Array.isArray(msg.sources) ? msg.sources : [],
         loading: false,
       }));
+    },
+    []
+  );
 
-      setChats((previous) =>
-        previous.map((chat) =>
-          chat.id === chatId
-            ? {
-              ...chat,
-              messages: loadedMessages,
-              messagesLoaded: true,
-            }
-            : chat
-        )
-      );
-      return loadedMessages;
-    } catch {
-      setChatError("Failed to load conversation messages.");
-      return null;
-    }
-  }
+  const loadConversationMessages = useCallback(
+    async (chatId: string): Promise<Message[] | null> => {
+      try {
+        const loadedMessages = await fetchMessagesForChat(chatId);
+        if (loadedMessages === null) return null;
 
-  async function loadConversations() {
+        shouldInstantScrollRef.current = true;
+        setChats((previous) =>
+          previous.map((chat) =>
+            chat.id === chatId
+              ? {
+                ...chat,
+                messages: loadedMessages,
+                messagesLoaded: true,
+              }
+              : chat
+          )
+        );
+        return loadedMessages;
+      } catch {
+        setChatError("Failed to load conversation messages.");
+        return null;
+      }
+    },
+    [fetchMessagesForChat]
+  );
+
+  const loadConversations = useCallback(async () => {
     setIsLoadingChats(true);
     setChatError("");
 
@@ -267,17 +288,8 @@ function App() {
       const data: { conversations?: ConversationApiItem[] } = await response.json();
       const items = data.conversations || [];
 
-      const loadedChats: Chat[] = items.map((item) => ({
-        id: item.id,
-        title: item.title || "New chat",
-        messages: [],
-        sessionId: item.session_id || item.id,
-        messagesLoaded: false,
-      }));
-
-      setChats(loadedChats);
-
-      if (loadedChats.length === 0) {
+      if (items.length === 0) {
+        setChats([]);
         setActiveChatId(null);
         writeStoredActiveChatId(null);
         return;
@@ -285,19 +297,50 @@ function App() {
 
       const storedId = readStoredActiveChatId();
       const nextActive =
-        (storedId && loadedChats.some((chat) => chat.id === storedId)
+        storedId && items.some((item) => item.id === storedId)
           ? storedId
-          : loadedChats[0].id);
+          : items[0].id;
 
+      // Fetch active chat messages BEFORE committing state so the welcome
+      // screen never flashes and sidebar + thread hydrate in one render.
+      let activeMessages: Message[] = [];
+      let activeMessagesLoaded = false;
+      try {
+        const fetched = await fetchMessagesForChat(nextActive);
+        if (fetched !== null) {
+          activeMessages = fetched;
+          activeMessagesLoaded = true;
+        }
+      } catch {
+        setChatError("Failed to load conversation messages.");
+      }
+
+      const loadedChats: Chat[] = items.map((item) => ({
+        id: item.id,
+        title: item.title || "New chat",
+        messages: item.id === nextActive ? activeMessages : [],
+        sessionId: item.session_id || item.id,
+        messagesLoaded: item.id === nextActive ? activeMessagesLoaded : false,
+      }));
+
+      shouldInstantScrollRef.current = true;
+      setChats(loadedChats);
       setActiveChatId(nextActive);
       writeStoredActiveChatId(nextActive);
-      await loadConversationMessages(nextActive);
     } catch {
       setChatError("Unable to reach server to load conversations.");
     } finally {
       setIsLoadingChats(false);
     }
-  }
+  }, [fetchMessagesForChat]);
+
+  useEffect(() => {
+    if (didInitRef.current) return;
+    didInitRef.current = true;
+    checkBackend();
+    loadDocuments();
+    loadConversations();
+  }, [loadConversations]);
 
   async function checkBackend() {
     try {
@@ -366,6 +409,7 @@ function App() {
   }
 
   async function selectChat(chatId: string) {
+    shouldInstantScrollRef.current = true;
     setActiveChatId(chatId);
     writeStoredActiveChatId(chatId);
     setShowDocuments(false);
@@ -373,7 +417,12 @@ function App() {
 
     const existing = chats.find((chat) => chat.id === chatId);
     if (!existing?.messagesLoaded) {
-      await loadConversationMessages(chatId);
+      setIsLoadingMessages(true);
+      try {
+        await loadConversationMessages(chatId);
+      } finally {
+        setIsLoadingMessages(false);
+      }
     }
   }
 
@@ -803,9 +852,11 @@ function App() {
               )}
 
               {isLoadingChats ? (
-                <p className="sidebar-empty">
-                  Loading conversations...
-                </p>
+                <div className="sidebar-skeleton" aria-hidden="true">
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row short" />
+                  <div className="skeleton-row medium" />
+                </div>
               ) : chats.length === 0 ? (
                 <p className="sidebar-empty">
                   Your conversations will appear here.
@@ -977,10 +1028,29 @@ function App() {
           </section>
         ) : (
           <section
-            className={`chat-view ${activeChat?.messages.length ? "has-messages" : "empty-chat"
+            className={`chat-view ${showChatSkeleton || activeChat?.messages.length ? "has-messages" : "empty-chat"
               }`}
           >
-            {!activeChat || activeChat.messages.length === 0 ? (
+            {showChatSkeleton ? (
+              <div className="messages-container chat-skeleton" aria-busy="true" aria-label="Loading conversation">
+                <div className="message">
+                  <div className="skeleton-avatar" />
+                  <div className="message-body">
+                    <div className="skeleton-line name" />
+                    <div className="skeleton-line medium" />
+                  </div>
+                </div>
+                <div className="message">
+                  <div className="skeleton-avatar" />
+                  <div className="message-body">
+                    <div className="skeleton-line name" />
+                    <div className="skeleton-line full" />
+                    <div className="skeleton-line full" />
+                    <div className="skeleton-line short" />
+                  </div>
+                </div>
+              </div>
+            ) : !activeChat || activeChat.messages.length === 0 ? (
               <div className="welcome-screen">
                 <div className="welcome-mark"><Sparkles size={27} /></div>
                 <h1>How can I help you today?</h1>
