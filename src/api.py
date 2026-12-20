@@ -390,6 +390,24 @@ def health_check():
     }
 
 
+def _format_rate_limit_message(error: RateLimitError) -> str:
+    raw = str(error).lower()
+    if (
+        "per day" in raw
+        or "rpd" in raw
+        or "tpd" in raw
+        or "daily" in raw
+    ):
+        return (
+            "The AI service has temporarily reached its usage limit. "
+            "Please try again later."
+        )
+    return (
+        "The AI service is temporarily rate-limited. "
+        "Please retry in a few seconds."
+    )
+
+
 # ==================================================
 # NORMAL ASK ENDPOINT
 # ==================================================
@@ -453,7 +471,7 @@ def ask_question(request: QuestionRequest):
             "sources": result["sources"]
         }
 
-    except RateLimitError:
+    except RateLimitError as error:
 
         logger.warning(
             "Groq rate limit reached | session_id=%s",
@@ -462,7 +480,7 @@ def ask_question(request: QuestionRequest):
 
         raise HTTPException(
             status_code=429,
-            detail="The AI service is temporarily rate-limited. Please retry in a few seconds."
+            detail=_format_rate_limit_message(error)
         )
 
     except APITimeoutError:
@@ -603,7 +621,7 @@ def ask_question_stream(request: QuestionRequest):
                 session_id
             )
 
-        except RateLimitError:
+        except RateLimitError as error:
 
             logger.warning(
                 "Streaming Groq rate limit reached | session_id=%s",
@@ -613,10 +631,7 @@ def ask_question_stream(request: QuestionRequest):
             yield format_sse(
                 "error",
                 {
-                    "message": (
-                        "The AI service is temporarily rate-limited. "
-                        "Please retry in a few seconds."
-                    )
+                    "message": _format_rate_limit_message(error)
                 }
             )
 
