@@ -4,7 +4,7 @@ import os
 import re
 
 from dotenv import load_dotenv
-from groq import Groq
+from groq import APIConnectionError, APITimeoutError, Groq, RateLimitError
 
 class AnswerVerifier:
 
@@ -20,7 +20,7 @@ class AnswerVerifier:
         self.client = Groq(
             api_key=api_key,
             timeout=30.0,
-            max_retries=2
+            max_retries=0
         )
         self.model = model or os.getenv("GROQ_MODEL") or "openai/gpt-oss-20b"
 
@@ -371,6 +371,10 @@ Return ONLY valid JSON in this structure:
                 verification_data=verification_data,
                 evidence=prepared_evidence
             )
+
+        except (RateLimitError, APITimeoutError, APIConnectionError):
+
+            raise
 
         except Exception as error:
 

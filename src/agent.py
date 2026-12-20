@@ -5,7 +5,13 @@ import re
 import threading
 
 from dotenv import load_dotenv
-from groq import BadRequestError, Groq
+from groq import (
+    APIConnectionError,
+    APITimeoutError,
+    BadRequestError,
+    Groq,
+    RateLimitError
+)
 
 from hybrid_retriever import HybridRetriever
 from context_compressor import ContextCompressor
@@ -39,7 +45,7 @@ class AgentToolCaller:
         self.client = Groq(
             api_key=api_key,
             timeout=30.0,
-            max_retries=2
+            max_retries=0
         )
 
         self.model = (
@@ -559,10 +565,28 @@ Answer the question using only the retrieved evidence.
 
         with session_lock:
 
-            answer = self._run_session(
-                question=question,
-                session_id=session_id
-            )
+            previous_last_sources = list(self.last_sources)
+            previous_session_sources = [
+                dict(source)
+                for source in self.last_sources_by_session.get(
+                    session_id,
+                    []
+                )
+            ]
+
+            try:
+                answer = self._run_session(
+                    question=question,
+                    session_id=session_id
+                )
+            except (RateLimitError, APITimeoutError, APIConnectionError):
+                # Preserve previously completed source metadata on transient
+                # upstream Groq failures.
+                self.last_sources = previous_last_sources
+                self.last_sources_by_session[session_id] = (
+                    previous_session_sources
+                )
+                raise
 
             sources = [
                 dict(source)
